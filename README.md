@@ -1,64 +1,105 @@
 # Oroboro Discord Bot — Your System Only
 
-This bot is built exclusively around your Oroboro system (Transcriber + Dictator + Nexus).  
-It hangs out with you in text and voice channels, stores everything you say, and transcribes speech into the chronicles.
+A Discord bot that is **only Caitlyn's Oroboro system** (Transcriber + Dictator + Nexus, with Levy and Genesis, as defined in [oroboro-relay](https://github.com/caitlynrandels-del/oroboro-relay) `oroboro-core.js`).
+It sits in your voice channel, **transcribes what you say live, locally**, appends every transcript to its own append-only store (the Nexus), and posts the transcript to Discord as plain lines.
 
-## What it does
-- **Text**: Every message from you is automatically added to the Transcriber chronicles.
-- **Voice**: Join your voice channel. Transcribe attached audio files or short segments. (Full continuous live transcription requires a voice-receive extension — see notes below.)
-- **Recall**: `!recall keyword` pulls matching entries from your system.
-- **Status**: `!status` shows how many entries are stored.
-- Everything is saved locally in `oroboro_chronicles.json` — your system, no external cloud.
+Speculative modeling only. Not medical, legal, or operational advice.
 
-## Setup (one time)
+## What it does (and doesn't)
 
-1. Create a Discord Application & Bot  
-   → https://discord.com/developers/applications  
-   → New Application → Bot → Reset Token → copy the token.
+- **Live voice transcription of you only.** Your audio is streamed into a local Vosk recognizer while you talk. When you pause, the finished line is saved to the Nexus and posted as a transcript line: `[Dec 13 16:30:05 MST] what you said`. While you're mid-sentence, one "live" message shows the in-progress words (edited at most about every 1.5 s) and then becomes the final line.
+- **Your text messages** are logged to the Nexus silently.
+- **Voice messages and audio files you post** (record one from the Discord mobile app) are transcribed locally and posted the same way. This also works when live voice is unavailable on a host.
+- **It never talks back.** No replies, no acknowledgements, no commentary, no TTS. The only things it posts are transcript lines. Command answers go to your DMs or are a reaction on your command message. The future self-posting hook (`SELF_POST_ENABLED`) is off and has no behavior yet.
+- **Nothing leaves the box.** Speech-to-text is local (Vosk). No outside LLM or AI/speech API. The only network traffic is Discord, plus a one-time download of the 40 MB speech model if it isn't baked in.
 
-2. Enable privileged intents  
-   → Bot tab → turn on **Message Content Intent** and **Server Members Intent** (optional).
+### Strictly your system
+- Every command and every listener ignores everyone except `OWNER_ID` (strangers get no reply at all). The bot will not start without `OWNER_ID`.
+- Only **your** audio is transcribed. Other people's audio is dropped on arrival: never buffered, never transcribed, never stored. Audio from an unidentified speaker is dropped too. Raw audio is never kept, only the text.
+- DMs: only yours are read. If `GUILD_ID` is set, the bot ignores other servers and leaves any server that isn't `GUILD_ID`.
+- Transcript posts use "no mentions" so spoken words can never ping anyone.
+- Keep **Public Bot** off in the Developer Portal so nobody else can invite it.
 
-3. Invite the bot  
-   → OAuth2 → URL Generator → scopes: `bot` + `applications.commands`  
-   → Permissions: Send Messages, Read Message History, Connect, Speak, Use Voice Activity.  
-   → Open the generated URL and add it to your server.
+## Commands (owner only)
 
-4. Host it (phone-friendly options below)
+| Command | What it does |
+|---|---|
+| `!join` | Join the voice channel you're in and start transcribing you. Reacts 👂 (or ❌ if you're not in voice). |
+| `!leave` | Stop and leave. The bot also leaves on its own when you leave voice. |
+| `!status` | DMs you counts: chronicles, lexicon, Levy weight, Nexus lines, backup position, speech model, live-voice stats, transcript channel, last post error. |
+| `!export` | DMs you the whole Nexus log as gzip JSONL (split into parts if large). |
+| `!transcripts here` / `#channel` / `<id>` / `reset` | Choose where transcript lines are posted (stored in the Nexus, so it survives restarts). |
 
-## Phone-only hosting
-Since you're on your phone, use a free web-based host that pulls from GitHub:
+**Transcript channel, in order:** `!transcripts` choice, then `TRANSCRIPT_CHANNEL_ID`, then the channel where you ran `!join` (or, with `AUTO_FOLLOW`, the voice channel's own text chat).
 
-- **FreeGameHost** (https://freegamehost.xyz) — free Python Discord bot hosting, no card, GitHub or file upload, mobile panel.
-- **Bot-Hosting.net** — free tier, GitHub deploy, renew every few days.
-- **Render** or **Railway** — connect the repo, set DISCORD_BOT_TOKEN as env var, use Background Worker.
+## How it's built
 
-Set the start command to: `python oroboro_discord_bot.py`
+| File | Role |
+|---|---|
+| `oroboro_discord_bot.py` | Discord glue: owner lock, commands, listeners, DM backup/restore. |
+| `oroboro/core.py` | Nexus, Transcriber, Dictator, Levy, Genesis. Pipeline: Dictator → Transcriber → Levy → Nexus → Genesis mirror. |
+| `oroboro/voice.py` | Owner-only live sink: 48 kHz stereo → 16 kHz mono → streaming recognizer, partials and finals. |
+| `oroboro/stt.py` | Vosk engine (lazy load, idle unload), ffmpeg decode for files. |
+| `oroboro/poster.py` | Transcript feed: batching, 2000-char splitting, live-message edits, rate-limit gaps. |
+| `oroboro/backup.py` | Off-site persistence through your own DMs. |
+| `oroboro/health.py` | Tiny `/health` endpoint (only when the host sets `PORT`). |
+| `oroboro/config.py` | Environment-only configuration. |
 
-Add environment variable: `DISCORD_BOT_TOKEN=your_token`
+Nexus definitions follow the canonical `oroboro-core.js`: Nexus = registry + persistent archive + telemetry; Transcriber = chronicles, lexicon, critical flag (same trigger words); Dictator finalizes speech into the Transcriber; Levy weights every record (critical 10, otherwise 1); Genesis is the origin ("I am the OG avatar") that all history mirrors back to. Nothing is capped; the archive only grows.
 
-## Commands
-| Command              | What it does                                      |
-|----------------------|---------------------------------------------------|
-| `!join`              | Bot joins your current voice channel              |
-| `!leave`             | Bot leaves voice                                  |
-| `!listen 15`         | Listens for N seconds (basic)                     |
-| `!transcribe_file`   | Reply to or attach an audio file → transcribes & archives |
-| `!recall [keyword]`  | Shows recent or matching chronicles               |
-| `!status`            | System status                                     |
+### Voice stack and why
+- **Receive:** **py-cord 2.8.1** (`discord.sinks`) with Discord's DAVE end-to-end voice encryption handled (`davey`). `discord-ext-voice-recv` does not decrypt DAVE, so it can't read current Discord voice. py-cord's built-in sinks are unusable in 2.8.1, so `OwnerSink` is a small custom sink that streams frames live (it does not wait for a recording to stop).
+- **Transcription:** **Vosk, small English model (vosk-model-small-en-us-0.15)**. Streaming, CPU only, about 190 MB RAM measured, about 0.13x real-time on a full modern core. faster-whisper tiny isn't streaming and needs more RAM. **Google's speech API is not used.**
+- **Honest status:** py-cord marks voice receive as work in progress after DAVE, and it can only be proven against real Discord. The Vosk, sink, poster, Nexus, backup and owner-lock code were tested locally with simulated audio. If live receive misbehaves on your first try, `!status` shows frame counts, and **voice messages still work**.
 
-## Continuous Voice Transcription Notes
-Full real-time capture of Discord voice packets is not in the base `discord.py` library.  
-For true continuous listening + transcription while you talk in voice:
+### Persistence
+The Nexus is `DATA_DIR/nexus.jsonl`: one JSON record per line, appended only, never rewritten. On first start it also imports an old `oroboro_chronicles.json` placed in `DATA_DIR`.
 
-- Use the `discord-ext-voice-recv` extension, or
-- Switch to Pycord (which has built-in sinks), or
-- Use one of the open-source voice-recording stacks that feed Faster-Whisper locally.
+| Host | Disk | What to do |
+|---|---|---|
+| Render **free** web service | Wiped on every redeploy, restart and sleep | Rely on DM backups (below). Set `BACKUP_HOURS=1`. |
+| Render paid + persistent disk | Kept | Mount a disk at `/data`. |
+| Bot-Hosting.net free | Panel storage (512 MB), hourly host backups per their docs | Normally persists; DM backups still protect you. |
+| Others | Check | Assume wiped unless they say otherwise. |
 
-The core Oroboro Dictator + Transcriber classes are already written so you can drop any audio buffer or WAV into `dictator.transcribe_audio_file()` and it will archive the result.
+**DM backups:** every `BACKUP_HOURS` (default 6) the bot DMs *you* new Nexus lines as `oroboro-nexus-<start>-<end>.jsonl.gz` files. On a fresh disk it finds those files in your DMs and restores them automatically. Keep those DMs. `!export` sends the full log on demand.
 
-## Privacy
-This bot is meant to run on your machine or a private host. All transcripts stay in the local JSON file.  
-Set `OWNER_ID` in the script to your Discord user ID so it only responds to you.
+## Deploy from your phone
 
-Your system. Your chronicles. Nothing else.
+### 1. Create the bot (mobile browser at https://discord.com/developers/applications)
+1. New Application → name it → Create. Copy the **Application ID** (General Information).
+2. **Bot** tab → turn **Public Bot OFF**. Under Privileged Gateway Intents turn on **Message Content Intent**. Leave Presence and Server Members off.
+3. **Reset Token** → copy it. This is `DISCORD_TOKEN`. Paste it only into your host's secret/env-var field, never into GitHub.
+4. Invite the bot with this link (put your Application ID in):
+   `https://discord.com/oauth2/authorize?client_id=YOUR_APP_ID&scope=bot&permissions=1117248`
+   (permissions: View Channels, Send Messages, Add Reactions, Read Message History, Connect.) Pick your server.
+5. In the Discord app: Settings → Advanced → **Developer Mode on**. Then profile → ⋯ → **Copy User ID** (= `OWNER_ID`). Long-press your server icon → **Copy Server ID** (= `GUILD_ID`). Long-press a text channel → **Copy Channel ID** (= `TRANSCRIPT_CHANNEL_ID`, optional).
+
+### 2a. Host on Render (free web service)
+1. In your phone browser open render.com → sign up with GitHub (it may ask for a card even on free).
+2. New + → **Blueprint** → choose `caitlynrandels-del/oroboro-discord-bot` (after the PR is merged, or pick the PR branch) → apply. It reads `render.yaml` (Docker, free plan).
+3. When asked, fill `DISCORD_TOKEN`, `OWNER_ID`, `GUILD_ID` (optional `TRANSCRIPT_CHANNEL_ID`).
+4. Wait for "Live". Copy the service URL (`https://….onrender.com`).
+5. **Keep it awake:** a free web service sleeps after 15 minutes without web traffic, which disconnects the bot. In a mobile browser create a free monitor at UptimeRobot (or cron-job.org) hitting `<your URL>/health` every 5 minutes.
+
+*Web Service vs Background Worker:* a Background Worker is the natural fit (no web port) but Render has no free workers; the free web service plus the `/health` endpoint and a pinger is the free path. Free instances have 750 hours a month, which covers one service running all month.
+
+### 2b. Alternative: Bot-Hosting.net (free plan)
+Create a Python bot deployment, point it at the GitHub repo (or upload the files), set the start command `python oroboro_discord_bot.py`, run `pip install -r requirements.txt`, and add the env vars in its panel. Their free plan needs a manual renewal every 4 days (from your phone), and offers 256 MB RAM and 25% of a CPU (their docs, Dec 2026): tight for the speech model. FreeGameHost: not verified. libopus is needed for live voice and I can't confirm it exists on those hosts. If it isn't there, the bot says so in a DM and voice messages still work.
+
+### 3. Test
+1. In your server: join a voice channel, then type `!join` in a text channel. You get 👂.
+2. Say a sentence. A `[timestamp] …` line appears after you pause.
+3. `!status` (answer arrives in DMs). Frames from you should climb while you talk.
+4. Post a Discord voice message in the text channel: its transcript is posted.
+5. `!export` and check your DMs for the .jsonl.gz file.
+6. Ask a friend to say something in the same voice channel: nothing should appear.
+
+## Limits and risks
+- **CPU is the constraint.** Vosk small needs roughly 0.13 CPU-seconds per second of speech on a modern full core. A 25% CPU slice should keep up; Render's free tier has a much smaller CPU share and may lag behind during long speech. Latency after you pause is about 1 second (0.8 s silence timer plus decode) on an adequate host.
+- **RAM:** about 250 MB process total with the model loaded. Fine for 512 MB, tight for 256 MB. The model unloads after `STT_IDLE_UNLOAD_MIN` idle minutes.
+- **Cold starts:** a sleeping free Render service takes about a minute to wake, and the bot reconnects once awake. Without a pinger it will miss your speech.
+- **Live edits** are throttled to one per 1.5 s; Discord also rate-limits posts, so lines are batched and the library waits out any 429.
+- **Model quality:** the small model is fast, not perfect; it has no punctuation. A larger Vosk model can be set with `VOSK_MODEL_URL` if RAM allows.
+- The bot opens and decodes everyone's voice packets inside Discord's library before the owner check drops them. Nothing of theirs is kept.
+- Rotate the token in the Developer Portal if it ever leaks. Never commit `.env`.

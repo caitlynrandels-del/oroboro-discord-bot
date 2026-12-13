@@ -1,3 +1,9 @@
-discord.py>=2.3.0
-SpeechRecognition>=3.10.0
-python-dotenv
+# Voice receive + DAVE (Discord's voice E2EE) decrypt: py-cord 2.8.x. Do NOT also install discord.py (same module name).
+py-cord[voice]==2.8.1
+# Local speech-to-text (no outside API). ~190 MB RAM with the small English model.
+vosk==0.3.45
+numpy>=1.26
+# Static ffmpeg binary so voice messages / audio files decode on any host (no apt needed)
+imageio-ffmpeg>=0.5
+python-dotenv>=1.0
+tzdata

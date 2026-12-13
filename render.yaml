@@ -1,0 +1,27 @@
+# Render Blueprint. On Render's website: New > Blueprint > pick this repo.
+# FREE tier is a *Web Service* (free Background Workers do not exist). Free web services sleep after
+# 15 min without inbound HTTP traffic and lose their disk on every sleep/redeploy/restart, so:
+#   1) point a free pinger (UptimeRobot / cron-job.org) at https://<your-service>.onrender.com/health every 5 min
+#   2) rely on the bot's DM backups for persistence (BACKUP_HOURS), see README.
+# If you ever pay for a Background Worker + persistent disk, change type: web -> worker, delete
+# healthCheckPath, and mount a disk at /data.
+services:
+  - type: web
+    name: oroboro-discord-bot
+    runtime: docker
+    plan: free
+    autoDeploy: true
+    healthCheckPath: /health
+    envVars:
+      - key: DISCORD_TOKEN
+        sync: false        # you type it in Render's dashboard; never commit it
+      - key: OWNER_ID
+        sync: false
+      - key: GUILD_ID
+        sync: false
+      - key: TRANSCRIPT_CHANNEL_ID
+        sync: false
+      - key: DATA_DIR
+        value: /data
+      - key: BACKUP_HOURS
+        value: "1"

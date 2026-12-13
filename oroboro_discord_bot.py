@@ -1,204 +1,437 @@
 # Oroboro Discord Bot
-# Only Caitlyn's system: Transcriber + Dictator + Nexus
-# Hangs out in text & voice, transcribes speech, adds everything to the system.
+# Only Caitlyn's system: Transcriber + Dictator + Nexus (+ Levy, Genesis).
+# TRANSCRIPTION ONLY: it listens in voice, logs her text messages, transcribes her speech locally,
+# appends every transcript to the Nexus AND posts it to Discord as a plain line "[timestamp] text".
+# It never speaks, never replies, never comments. Control commands (join / leave / status / export /
+# transcripts) answer her by DM or a reaction, never with a chat message.
+#
+# Config is environment-only (see .env.example): DISCORD_TOKEN, OWNER_ID, optional GUILD_ID, DATA_DIR.
+# Every command and listener ignores everyone except OWNER_ID.
+
+import asyncio
+import logging
+import os
+import tempfile
+from pathlib import Path
 
 import discord
 from discord.ext import commands
-import speech_recognition as sr
-import asyncio
-import json
-import os
-from datetime import datetime
-from pathlib import Path
-import io
-import wave
-import tempfile
+
+from oroboro import backup as bk
+from oroboro import config as cfgmod
+from oroboro.core import build_system
+from oroboro.health import start_health_server
+from oroboro.poster import TranscriptPoster
+from oroboro.stt import VoskEngine, ensure_model
+from oroboro.voice import OwnerSink
+
+log = logging.getLogger("oroboro")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+
+cfg = cfgmod.load()
+
+AUDIO_EXT = (".ogg", ".oga", ".opus", ".mp3", ".m4a", ".wav", ".aac", ".flac", ".webm", ".mp4", ".mov")
 
 # ---------- Oroboro Core System ----------
-class OroboroTranscriber:
-    def __init__(self, storage_path="oroboro_chronicles.json"):
-        self.storage_path = storage_path
-        self.lexicon = {}
-        self.chronicles = []
-        self.anonymous_log = []
-        self.load()
-
-    def load(self):
-        if os.path.exists(self.storage_path):
-            with open(self.storage_path, "r") as f:
-                data = json.load(f)
-                self.lexicon = data.get("lexicon", {})
-                self.chronicles = data.get("chronicles", [])
-                self.anonymous_log = data.get("anonymous_log", [])
-
-    def save(self):
-        with open(self.storage_path, "w") as f:
-            json.dump({
-                "lexicon": self.lexicon,
-                "chronicles": self.chronicles,
-                "anonymous_log": self.anonymous_log
-            }, f, indent=2)
-
-    def add_entry(self, text, source="discord", speaker="Caitlyn", weight=1.0):
-        entry = {
-            "timestamp": datetime.utcnow().isoformat() + "Z",
-            "text": text,
-            "source": source,
-            "speaker": speaker,
-            "weight": weight
-        }
-        self.chronicles.append(entry)
-        self.anonymous_log.append(entry)
-        self.save()
-        return entry
-
-    def query(self, keyword):
-        return [c for c in self.chronicles if keyword.lower() in c["text"].lower()]
-
-class OroboroDictator:
-    def __init__(self, transcriber: OroboroTranscriber):
-        self.transcriber = transcriber
-        self.recognizer = sr.Recognizer()
-
-    def transcribe_audio_file(self, wav_path):
-        try:
-            with sr.AudioFile(wav_path) as source:
-                audio = self.recognizer.record(source)
-            text = self.recognizer.recognize_google(audio)
-            return text
-        except Exception as e:
-            return f"[transcription failed: {str(e)}]"
-
-    def process_and_store(self, text, source="voice"):
-        if text and not text.startswith("[transcription failed"):
-            return self.transcriber.add_entry(text, source=source)
-        return None
-
-class OroboroNexus:
-    def __init__(self, transcriber):
-        self.transcriber = transcriber
-        self.runtime = {}
-
-    def register(self, key, value):
-        self.runtime[key] = value
-
-    def archive(self, entry):
-        return self.transcriber.add_entry(entry.get("text", ""), source="nexus")
+engine = VoskEngine(cfg.model_dir, cfg.model_url, cfg.stt_idle_unload_min)
+transcriber, dictator, nexus, levy, genesis = build_system(cfg.nexus_path, cfg.legacy_json_path, engine)
+backup_state = bk.BackupState(cfg.data_dir / "backup_state.json")
 
 # ---------- Discord Bot ----------
 intents = discord.Intents.default()
-intents.message_content = True
+intents.message_content = True   # privileged: enable in the Developer Portal
 intents.voice_states = True
+# Server Members intent is NOT needed: the owner is identified by ID only.
 
-bot = commands.Bot(command_prefix="!", intents=intents)
+bot = commands.Bot(command_prefix=cfg.prefix, intents=intents, help_command=None)
 
-transcriber = OroboroTranscriber()
-dictator = OroboroDictator(transcriber)
-nexus = OroboroNexus(transcriber)
+OWNER_ID = cfg.owner_id
+sinks: dict = {}          # guild id -> OwnerSink
+join_channels: dict = {}  # guild id -> default transcript channel id (where she ran !join / the voice channel's own chat)
+runtime_target: int | None = None  # set by !transcripts, stored in the Nexus (survives restarts)
+poster = TranscriptPoster(bot, lambda g: allowed_guild(g), edit_every=cfg.live_edit_seconds)
+try:
+    from zoneinfo import ZoneInfo
+    TZ = ZoneInfo(os.getenv("TRANSCRIPT_TZ") or "UTC")
+except Exception:
+    TZ = None
+_started = False
 
-# Only respond to the owner (you). Set your Discord user ID here.
-OWNER_ID = None  # e.g. 123456789012345678
+
+def load_runtime_target() -> None:
+    global runtime_target
+    for rec in nexus.replay():
+        if rec.get("type") == "register" and rec.get("id") == "transcript_channel":
+            runtime_target = (rec.get("data") or {}).get("channel_id")
+
+
+def transcript_target(default_id: int | None) -> int | None:
+    """Runtime !transcripts target > TRANSCRIPT_CHANNEL_ID > where she ran !join / the voice channel's chat."""
+    return runtime_target or cfg.transcript_channel_id or default_id
+
+
+def allowed_guild(guild) -> bool:
+    return guild is None or cfg.guild_id is None or guild.id == cfg.guild_id
+
+
+# ---------- owner lock: every command, every listener ----------
+@bot.check
+async def owner_only(ctx):
+    return ctx.author.id == OWNER_ID and allowed_guild(ctx.guild)
+
+
+async def react(ctx, emoji):
+    """Quiet acknowledgement: a reaction on her own command message."""
+    try:
+        await ctx.message.add_reaction(emoji)
+    except Exception:
+        pass
+
+
+async def dm_owner(text: str):
+    """Command answers go to her DMs, never to the channel."""
+    try:
+        await (await owner_dm()).send(text)
+    except Exception as e:
+        log.warning("could not DM owner: %s", e)
+
+
+@bot.event
+async def on_command_error(ctx, error):
+    if isinstance(error, (commands.CheckFailure, commands.CommandNotFound)):
+        return  # strangers (and typos) get no reply at all
+    log.warning("command error: %r", error)
+    await react(ctx, "\u274C")
+
+
+async def leave_foreign_guilds():
+    if not (cfg.leave_other_guilds and cfg.guild_id):
+        return
+    for g in list(bot.guilds):
+        if g.id != cfg.guild_id:
+            log.info("leaving guild %s (not GUILD_ID)", g.id)
+            await g.leave()
+
+
+@bot.event
+async def on_guild_join(guild):
+    if cfg.leave_other_guilds and cfg.guild_id and guild.id != cfg.guild_id:
+        await guild.leave()
+
 
 @bot.event
 async def on_ready():
+    global _started
     print(f"Oroboro Dictator online as {bot.user}")
     print("System ready. Chronicling everything you say.")
+    await leave_foreign_guilds()
+    if _started:
+        return
+    _started = True
+    load_runtime_target()
+    poster.start()
+    loop = asyncio.get_running_loop()
+    loop.run_in_executor(None, _prefetch_model)
+    await restore_if_fresh()
+    loop.create_task(_housekeeping())
+
+
+def _prefetch_model():
+    try:
+        ensure_model(cfg.model_dir, cfg.model_url)
+    except Exception as e:  # voice transcription just stays unavailable; text keeps working
+        log.warning("speech model not ready: %s", e)
+
+
+async def _housekeeping():
+    ticks = 0
+    interval = 120
+    while True:
+        await asyncio.sleep(interval)
+        ticks += 1
+        engine.maybe_unload()
+        if cfg.backup_hours and ticks * interval >= cfg.backup_hours * 3600:
+            ticks = 0
+            try:
+                await backup_now()
+            except Exception as e:
+                log.warning("backup failed: %s", e)
+
+
+# ---------- persistence: DM'd gzip segments of the Nexus ----------
+async def owner_dm():
+    user = bot.get_user(OWNER_ID) or await bot.fetch_user(OWNER_ID)
+    return await user.create_dm()
+
+
+async def backup_now(start=None) -> int:
+    """DM any Nexus lines not yet backed up (or everything, if start=0). Returns lines sent."""
+    start = backup_state.get() if start is None else start
+    total = nexus.line_count()
+    sent = 0
+    if start >= total:
+        return 0
+    dm = await owner_dm()
+    while start < total:
+        blob, end = bk.make_segment(nexus, start, total)
+        if not blob:
+            break
+        await dm.send(content=f"Oroboro Nexus backup, lines {start}-{end}",
+                      file=discord.File(bk.as_file_bytes(blob), filename=bk.seg_name(start, end)))
+        sent += end - start
+        start = end
+        backup_state.set(start)
+    return sent
+
+
+async def restore_if_fresh():
+    """Fresh disk (only the genesis line)? Pull the segments back from the owner's DMs."""
+    if any(True for r in nexus.replay() if r.get("type") == "chronicle") or nexus.line_count() > 1:
+        return
+    try:
+        dm = await owner_dm()
+        found = []
+        async for m in dm.history(limit=None, oldest_first=True):
+            if m.author.id != bot.user.id:
+                continue
+            for a in m.attachments:
+                span = bk.parse_segment_name(a.filename)
+                if span:
+                    found.append((span[0], span[1], a))
+        blobs = [(s, e, await a.read()) for s, e, a in found]
+        lines = bk.merge_segments(blobs)
+        if not lines:
+            return
+        nexus.path.rename(nexus.path.with_suffix(".jsonl.fresh"))
+        with nexus.path.open("w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        nexus.metrics["records"] = len(lines)
+        transcriber.load()
+        genesis.reload()
+        backup_state.set(len(lines))
+        log.info("restored %d Nexus lines from DM backups", len(lines))
+    except Exception as e:
+        log.warning("restore skipped: %s", e)
+
+
+# ---------- text ----------
+def looks_like_audio(att: discord.Attachment) -> bool:
+    return (att.content_type or "").startswith("audio/") or att.filename.lower().endswith(AUDIO_EXT)
+
+
+async def transcribe_attachment(att: discord.Attachment) -> str:
+    suffix = Path(att.filename).suffix or ".ogg"
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+        path = tmp.name
+    try:
+        await att.save(path)
+        return await asyncio.to_thread(dictator.transcribe_audio_file, path)
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
 
 @bot.event
 async def on_message(message):
-    if message.author.bot:
-        return
-    if OWNER_ID and message.author.id != OWNER_ID:
+    if message.author.bot or message.author.id != OWNER_ID:
+        return  # owner only (DMs included)
+    if not allowed_guild(message.guild):
         return
 
-    # Store every message from you
-    entry = transcriber.add_entry(message.content, source="text", speaker=message.author.display_name)
-    
-    # Simple hang-out response: acknowledge and recall if relevant
-    if message.content.lower().startswith("!recall"):
-        keyword = message.content[8:].strip()
-        results = transcriber.query(keyword) if keyword else transcriber.chronicles[-5:]
-        reply = "From the chronicles:\n" + "\n".join([f"- {r['text'][:100]}" for r in results[-5:]])
-        await message.channel.send(reply)
-    elif "oroboro" in message.content.lower() or "transcribe" in message.content.lower():
-        await message.channel.send(f"Logged into the Transcriber. Total entries: {len(transcriber.chronicles)}")
-    else:
-        # Quiet hang-out: just store, occasional soft ack
-        if len(message.content) > 10:
-            await message.channel.send("Heard. Added to the system.", delete_after=8)
+    # Store every message from you (silently)
+    if message.content.strip():
+        transcriber.add_entry(message.content, source="text", speaker=message.author.display_name)
+
+    # Voice messages / audio files you post are transcribed locally, archived, and the transcript line
+    # is posted like a live one. Nothing is said beyond the transcript itself.
+    if not message.content.startswith(cfg.prefix):
+        for att in message.attachments:
+            if looks_like_audio(att):
+                text = await transcribe_attachment(att)
+                entry = dictator.process_and_store(text, source="voice-message", speaker=message.author.display_name)
+                if entry:
+                    poster.submit(transcript_target(message.channel.id), entry["text"], TZ)
+                else:
+                    try:
+                        await message.add_reaction("\u2754")
+                    except Exception:
+                        pass
+                break
 
     await bot.process_commands(message)
 
+
+# ---------- voice ----------
+# FUTURE HOOK (disabled): self-posting.
+# Caitlyn plans to have the bot post to Discord on its own later. cfg.self_post_enabled comes from
+# SELF_POST_ENABLED and defaults to off. NO posting behaviour exists yet: nothing reads this flag
+# except `!status`, which reports it. Build the feature behind this flag when it is time.
+
+
+async def heard(guild_id, text, meta):
+    """A finished spoken line from the owner: into the Nexus, then mirrored to Discord as a transcript line."""
+    target = transcript_target(join_channels.get(guild_id))
+    entry = dictator.process_and_store(text, source="voice", meta=meta)  # Nexus first, immediately
+    await poster.final(target, entry["text"] if entry else "", TZ)  # then the transcript line, as soon as she pauses
+
+
+async def heard_partial(guild_id, text):
+    """In-progress words: shown by editing one live message (throttled). Never stored; only finals are."""
+    if cfg.live_partials:
+        poster.partial(transcript_target(join_channels.get(guild_id)), text, TZ)
+
+
+def start_listening(vc) -> str | None:
+    """Returns None on success, or a short reason."""
+    if vc.is_recording():
+        return None
+    if not discord.opus.is_loaded():
+        return "libopus is not installed on this host"
+
+    async def on_text(text, meta, _gid=vc.guild.id):
+        await heard(_gid, text, meta)
+
+    async def on_partial(text, _gid=vc.guild.id):
+        await heard_partial(_gid, text)
+
+    sink = OwnerSink(OWNER_ID, engine, asyncio.get_running_loop(), on_text, cfg.silence_flush,
+                     on_partial=on_partial if cfg.live_partials else None)
+    try:
+        vc.start_recording(sink, lambda exc: log.info("recording ended: %r", exc))
+    except Exception as e:
+        sink.stop()
+        log.warning("start_recording failed: %r", e)
+        return f"{type(e).__name__}"
+    sinks[vc.guild.id] = sink
+    return None
+
+
+def stop_listening(vc) -> None:
+    try:
+        vc.stop_recording()
+    except Exception:
+        pass
+    sink = sinks.pop(vc.guild.id, None)
+    if sink:
+        sink.stop()
+
+
 @bot.command()
 async def join(ctx):
-    if not ctx.author.voice:
-        await ctx.send("Join a voice channel first.")
+    """Join your current voice channel and start transcribing you. Reacts instead of replying."""
+    if not ctx.guild or not ctx.author.voice:
+        await react(ctx, "\u274C")
         return
     channel = ctx.author.voice.channel
+    join_channels[ctx.guild.id] = ctx.channel.id  # default transcript channel: where she ran !join
     if ctx.voice_client:
         await ctx.voice_client.move_to(channel)
     else:
         await channel.connect()
-    await ctx.send("Oroboro is in the channel. Listening.")
+    problem = start_listening(ctx.voice_client)
+    if problem:
+        await dm_owner(f"Joined voice, but live listening did not start ({problem}). "
+                       "Voice messages and audio files you post are still transcribed.")
+        await react(ctx, "\u26A0\uFE0F")
+    else:
+        await react(ctx, "\U0001F442")
+
 
 @bot.command()
 async def leave(ctx):
     if ctx.voice_client:
+        stop_listening(ctx.voice_client)
         await ctx.voice_client.disconnect()
-        await ctx.send("Leaving. All speech already archived.")
+    await react(ctx, "\U0001F44B")
 
-@bot.command()
-async def listen(ctx, seconds: int = 10):
-    """Record a short segment of voice and transcribe it into the system."""
-    if not ctx.voice_client:
-        await ctx.send("I need to be in a voice channel first. Use !join")
+
+@bot.event
+async def on_voice_state_update(member, before, after):
+    if member.id != OWNER_ID or not allowed_guild(member.guild):
         return
+    vc = member.guild.voice_client
+    if vc and after.channel is None:  # you left voice: so do I
+        stop_listening(vc)
+        await vc.disconnect()
+    elif cfg.auto_follow and after.channel is not None:
+        if vc is None:
+            vc = await after.channel.connect()
+        elif vc.channel.id != after.channel.id:
+            await vc.move_to(after.channel)
+        join_channels.setdefault(member.guild.id, after.channel.id)  # the voice channel's own chat
+        start_listening(vc)
 
-    await ctx.send(f"Listening for {seconds} seconds...")
 
-    try:
-        await asyncio.sleep(seconds)
-        await ctx.send("Segment complete. (For full continuous transcription, run with a voice-receive sink. See README.)")
-    except Exception as e:
-        await ctx.send(f"Listen error: {e}")
-
-@bot.command()
-async def transcribe_file(ctx):
-    """Transcribe an attached audio file and add it to the system."""
-    if not ctx.message.attachments:
-        await ctx.send("Attach an audio file (wav/mp3/ogg).")
-        return
-    attachment = ctx.message.attachments[0]
-    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-        await attachment.save(tmp.name)
-        text = dictator.transcribe_audio_file(tmp.name)
-        entry = dictator.process_and_store(text, source="file")
-        await ctx.send(f"Transcribed and archived:\n> {text}")
-        os.unlink(tmp.name)
-
+# ---------- control: status + export (answers go to your DMs) ----------
 @bot.command()
 async def status(ctx):
-    await ctx.send(
+    sink = sinks.get(ctx.guild.id) if ctx.guild else None
+    voice = "off"
+    if sink:
+        s = sink.stats
+        voice = (f"on (frames from you {s['owner_frames']}, lines {s['lines']}, "
+                 f"others dropped {s['other_frames_dropped']}, errors {s['errors']})")
+    await dm_owner(
         f"**Oroboro System Status**\n"
         f"Chronicles: {len(transcriber.chronicles)}\n"
         f"Lexicon entries: {len(transcriber.lexicon)}\n"
+        f"Levy total weight: {levy.total_weight:g}\n"
+        f"Nexus archive lines: {nexus.line_count()} (backed up to line {backup_state.get()})\n"
+        f"Speech model: {'loaded' if engine.loaded() else 'idle'}\n"
+        f"Live voice: {voice}\n"
+        f"Transcript channel: {transcript_target(join_channels.get(ctx.guild.id) if ctx.guild else None)} "
+        f"(posted {poster.posted}, last error {poster.last_error or 'none'})\n"
+        f"Self-posting: {'flag on, but not built yet' if cfg.self_post_enabled else 'off'}\n"
         f"Last entry: {transcriber.chronicles[-1]['text'][:80] if transcriber.chronicles else 'none'}"
     )
+    await react(ctx, "\u2705")
 
-@bot.command()
-async def recall(ctx, *, keyword: str = ""):
-    results = transcriber.query(keyword) if keyword else transcriber.chronicles[-10:]
-    if not results:
-        await ctx.send("Nothing matching in the chronicles.")
-        return
-    lines = [f"[{r['timestamp'][:19]}] {r['text'][:120]}" for r in results[-8:]]
-    await ctx.send("**Chronicles:**\n" + "\n".join(lines))
+
+@bot.command(name="transcripts")
+async def transcripts_cmd(ctx, *, where: str = ""):
+    """!transcripts here | #channel | <channel id> | reset  -> where transcript lines are posted."""
+    global runtime_target
+    where = where.strip().lower()
+    if where in ("", "here"):
+        target = ctx.channel.id
+    elif where == "reset":
+        target = None
+    else:
+        digits = "".join(ch for ch in where if ch.isdigit())
+        if not digits:
+            await react(ctx, "\u274C")
+            return
+        target = int(digits)
+        ch = ctx.guild.get_channel(target) if ctx.guild else None
+        if ch is None:
+            await react(ctx, "\u274C")  # must be a channel in your server
+            return
+    runtime_target = target
+    nexus.register("transcript_channel", channel_id=target)
+    await react(ctx, "\u2705")
+
+
+@bot.command(name="export")
+async def export_cmd(ctx):
+    """DM yourself the whole Nexus log (gzip JSONL, split into parts if large)."""
+    n = await backup_now(start=0)
+    await react(ctx, "\u2705" if n else "\u2754")
+
 
 # ---------- Run ----------
+async def main():
+    runner = None
+    if cfg.port:  # Render web service: answer its health check from the first second
+        runner = await start_health_server(cfg.port)
+    try:
+        async with bot:
+            await bot.start(cfg.token)
+    finally:
+        if runner:
+            await runner.cleanup()
+
+
 if __name__ == "__main__":
-    TOKEN = os.getenv("DISCORD_BOT_TOKEN")
-    if not TOKEN:
-        print("Set DISCORD_BOT_TOKEN environment variable.")
-        print("Create a bot at https://discord.com/developers/applications")
-    else:
-        bot.run(TOKEN)
+    asyncio.run(main())

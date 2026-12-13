@@ -1,0 +1,14 @@
+# secrets and local state: never commit
+.env
+.env.*
+!.env.example
+data/
+*.jsonl
+*.jsonl.gz
+oroboro_chronicles.json
+# python / local
+__pycache__/
+*.pyc
+venv/
+.venv/
+models/
