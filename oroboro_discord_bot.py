@@ -30,11 +30,14 @@ from oroboro.poster import TranscriptPoster
 from oroboro.opusload import ensure_opus
 from oroboro.stt import VoskEngine, ensure_model
 from oroboro.voice import OwnerSink
+from oroboro import davefix
+from oroboro import loops as lp
 
 log = logging.getLogger("oroboro")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
 
 cfg = cfgmod.load()
+davefix.apply()  # DAVE (voice E2EE) receive: decrypt each speaker's frames as a member of the call
 
 AUDIO_EXT = (".ogg", ".oga", ".opus", ".mp3", ".m4a", ".wav", ".aac", ".flac", ".webm", ".mp4", ".mov")
 
@@ -42,6 +45,46 @@ AUDIO_EXT = (".ogg", ".oga", ".opus", ".mp3", ".m4a", ".wav", ".aac", ".flac", "
 engine = VoskEngine(cfg.model_dir, cfg.model_url, cfg.stt_idle_unload_min)
 transcriber, dictator, nexus, levy, genesis = build_system(cfg.nexus_path, cfg.legacy_json_path, engine)
 backup_state = bk.BackupState(cfg.data_dir / "backup_state.json")
+
+# ---------- Loops & themes (learned from the Nexus itself; see oroboro/loops.py) ----------
+loop_index = lp.build_from_nexus(nexus) if cfg.highlight_loops else None
+
+
+def _learn_loop(event, entry):
+    """Every chronicle (voice, voice message, text) teaches the loop index, right after it is in the Nexus."""
+    if event != "chronicle" or loop_index is None:
+        return
+    loop_index.add(len(transcriber.chronicles) - 1, str(entry.get("text", "")), entry.get("meta"),
+                   entry.get("speaker_id") or entry.get("speaker"), entry.get("timestamp"), entry.get("weight") or 1.0)
+
+
+nexus.subscribe(_learn_loop)
+
+
+def loop_echo(text, meta, speaker) -> dict | None:
+    """Does this new line echo earlier material strongly enough (adaptive bar)? Pure: changes nothing."""
+    if loop_index is None or not text:
+        return None
+    try:
+        from oroboro.core import utcnow
+        return loop_index.echo_meta(loop_index.analyse(text, meta, speaker, utcnow()))
+    except Exception as e:
+        log.warning("loop analysis failed: %r", e)
+        return None
+
+
+def render_line(text, echo) -> str:
+    return loop_index.render(text, echo) if (loop_index is not None and echo) else text
+
+
+def link_saver(idx: int):
+    """Remember the Discord message a transcript line landed in, so later echoes can jump back to it."""
+    def _cb(msg):
+        url = getattr(msg, "jump_url", None)
+        if url and loop_index is not None:
+            loop_index.set_link(idx, url)
+            nexus.append({"type": "link", "i": idx, "url": url})
+    return _cb
 
 # ---------- Discord Bot ----------
 intents = discord.Intents.default()
@@ -294,12 +337,16 @@ async def on_message(message):
                 notes: list = []
                 text = await transcribe_attachment(att, notes)
                 meta = {"midi": {"notes": notes, "summary": md.compact(notes), "count": len(notes)}} if cfg.midi_enabled else None
+                echo = loop_echo(text, meta, message.author.id)
+                if echo:
+                    meta = {**(meta or {}), "echo": echo}
                 entry = dictator.process_and_store(text, source="voice-message", speaker=message.author.display_name,
                                                    meta=meta, speaker_id=message.author.id)
                 if entry:
                     remember_notes(notes, message.author.id)
                     poster.submit(transcript_target(message.channel.id),
-                                  label_for(message.author.display_name) + entry["text"] + midi_suffix(notes), TZ)
+                                  label_for(message.author.display_name) + render_line(entry["text"], echo)
+                                  + midi_suffix(notes), TZ, on_sent=link_saver(len(transcriber.chronicles) - 1))
                 else:
                     try:
                         await message.add_reaction("\u2754")
@@ -341,12 +388,16 @@ async def heard(guild_id, text, meta):
     if not text:
         await poster.final(target, "", TZ, key=sid)  # nothing intelligible: clear a stale live line
         return
+    echo = loop_echo(text, meta, sid)
+    if echo:
+        meta = {**meta, "echo": echo}  # the link to earlier entries is stored in the Nexus with the line
     entry = dictator.process_and_store(text, source="voice", speaker=sname or "Caitlyn", meta=meta,
                                        speaker_id=sid)  # Nexus first, immediately
     if entry:  # then the transcript line, as soon as the speaker pauses
         notes = (meta.get("midi") or {}).get("notes") or []
         remember_notes(notes, sid)
-        await poster.final(target, entry["text"] + midi_suffix(notes), TZ, key=sid, label=label_for(sname))
+        await poster.final(target, render_line(entry["text"], echo) + midi_suffix(notes), TZ, key=sid,
+                           label=label_for(sname), on_sent=link_saver(len(transcriber.chronicles) - 1))
 
 
 async def heard_partial(guild_id, text, info):
@@ -380,6 +431,10 @@ def start_listening(vc) -> str | None:
         log.warning("start_recording failed: %r", e)
         return f"{type(e).__name__}"
     sinks[vc.guild.id] = sink
+    try:
+        asyncio.get_running_loop().create_task(davefix.report_after_join(vc))
+    except Exception:
+        pass
     return None
 
 
@@ -473,6 +528,8 @@ async def status(ctx):
         f"Transcript channel: {transcript_target(join_channels.get(ctx.guild.id) if ctx.guild else None)} "
         f"(posted {poster.posted}, last error {poster.last_error or 'none'})\n"
         f"Self-posting: {'flag on, but not built yet' if cfg.self_post_enabled else 'off'}\n"
+        f"Voice E2EE (DAVE): {davefix.status()}\n"
+        f"Loops: {(str(loop_index.marked) + ' echoes marked of ' + str(loop_index.n) + ' lines') if loop_index else 'off'}\n"
         f"Last entry: {transcriber.chronicles[-1]['text'][:80] if transcriber.chronicles else 'none'}"
     )
     await ack(ctx, "\u2705" if ok else "\u26A0\uFE0F")
@@ -534,6 +591,20 @@ async def export_cmd(ctx):
         except Exception as e:
             log.warning("midi export failed: %r", e)
     await ack(ctx, ("\u2705" if sent else "\u2754") if ok else "\u274C")
+
+
+@bot.command(name="loops", aliases=["themes"])
+async def loops_cmd(ctx):
+    """DM the person who ran it her top recurring phrases, theme clusters, rhythms and MIDI motifs."""
+    if loop_index is None:
+        await ack(ctx, "\u2754")
+        return
+    text = loop_index.summary()
+    ok = True
+    from oroboro.poster import pack
+    for part in pack(text.split("\n")):
+        ok = await dm_user(ctx.author, part) and ok
+    await ack(ctx, "\u2705" if ok else "\u26A0\uFE0F")
 
 
 def session_midi_notes() -> list:

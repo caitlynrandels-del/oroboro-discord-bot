@@ -28,6 +28,15 @@ def stamp(tz=None) -> str:
     return datetime.now(tz or timezone.utc).strftime("[%b %d %H:%M:%S %Z]")
 
 
+def _notify(cb, msg) -> None:
+    if cb is None:
+        return
+    try:
+        cb(msg)
+    except Exception as e:  # a link callback must never break posting
+        log.debug("on_sent callback failed: %r", e)
+
+
 def split_line(line: str, limit: int = LIMIT) -> list[str]:
     parts: list[str] = []
     while len(line) > limit:
@@ -70,6 +79,7 @@ class TranscriptPoster:
         self.posted = 0
         self.last_error: str | None = None
         self._task: asyncio.Task | None = None
+        self.callbacks: dict[int, list] = {}  # channel id -> [(line start, on_sent)] waiting for their message
 
     def start(self) -> None:
         if self._task is None:
@@ -85,7 +95,8 @@ class TranscriptPoster:
         st = self.live.setdefault(k, {"msg": None, "text": "", "sent_text": "", "at": 0.0})
         st["text"] = f"{stamp(tz)} {label}{text} \u2026"[:LIMIT]
 
-    async def final(self, channel_id: int | None, text: str, tz=None, key=None, label: str = "") -> None:
+    async def final(self, channel_id: int | None, text: str, tz=None, key=None, label: str = "",
+                    on_sent=None) -> None:
         """A finished utterance. Turns that speaker's live message into the final line, or queues a normal line."""
         if channel_id is None:
             return
@@ -98,6 +109,7 @@ class TranscriptPoster:
                     if text:
                         full = f"{stamp(tz)} {line}"
                         await msg.edit(content=split_line(full)[0])
+                        _notify(on_sent, msg)
                         if len(full) > LIMIT:
                             self.submit(channel_id, f"(cont.) {line[LIMIT - 40:]}", tz)
                     else:
@@ -107,7 +119,7 @@ class TranscriptPoster:
                 except Exception as e:
                     self.last_error = f"{type(e).__name__}"
                     log.warning("live finalize failed: %r", e)
-        self.submit(channel_id, line, tz)
+        self.submit(channel_id, line, tz, on_sent=on_sent)
 
     async def _run_live(self) -> None:
         while True:
@@ -132,10 +144,14 @@ class TranscriptPoster:
                         st["at"] = now
                         log.warning("live edit failed: %r", e)
 
-    def submit(self, channel_id: int | None, text: str, tz=None) -> None:
+    def submit(self, channel_id: int | None, text: str, tz=None, on_sent=None) -> None:
+        """Queue a line. on_sent(message) is called once the message holding it exists (for jump links)."""
         if channel_id is None or not text:
             return
-        self.buf.setdefault(channel_id, []).append(f"{stamp(tz)} {text}")
+        line = f"{stamp(tz)} {text}"
+        self.buf.setdefault(channel_id, []).append(line)
+        if on_sent is not None:
+            self.callbacks.setdefault(channel_id, []).append((split_line(line)[0][:300], on_sent))
         self.event.set()
 
     async def _resolve(self, channel_id: int):
@@ -159,7 +175,11 @@ class TranscriptPoster:
                     continue
                 for chunk in pack(lines):
                     try:
-                        await ch.send(chunk, allowed_mentions=discord.AllowedMentions.none())
+                        sent = await ch.send(chunk, allowed_mentions=discord.AllowedMentions.none())
+                        waiting = self.callbacks.get(cid) or []
+                        for item in [w for w in waiting if w[0] in chunk]:
+                            waiting.remove(item)
+                            _notify(item[1], sent)
                         self.posted += 1
                         self.last_error = None
                     except Exception as e:

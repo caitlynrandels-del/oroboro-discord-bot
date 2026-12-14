@@ -41,6 +41,7 @@ Both modes: if `GUILD_ID` is set, the bot ignores other servers and leaves any s
 | `!leave` | Stop and leave. The bot also leaves on its own when you leave voice. |
 | `!status` | DMs you counts: chronicles, lexicon, Levy weight, Nexus lines, backup position, speech model, live-voice stats, transcript channel, last post error. |
 | `!export` | DMs you the whole Nexus log as gzip JSONL (split into parts if large). |
+| `!loops` / `!themes` | DMs you her top recurring phrases, theme clusters, rhythms and MIDI motifs, with jump links. |
 | `!transcripts here` / `#channel` / `<id>` / `reset` | Choose where transcript lines are posted (stored in the Nexus, so it survives restarts). |
 
 **Transcript channel, in order:** `!transcripts` choice, then `TRANSCRIPT_CHANNEL_ID`, then the channel where you ran `!join` (or, with `AUTO_FOLLOW`, the voice channel's own text chat).
@@ -119,6 +120,29 @@ py-cord loads libopus lazily, so `discord.opus.is_loaded()` is False until the f
 
 ## MIDI transcriber (from Oroboro World)
 The bot reuses the MIDI transcriber from `oroboro-world-offline/index.html` (the `mdCore` pitch helpers and the "MIDI transcriber" block): YIN pitch + RMS loudness, pitch to MIDI note (`69 + 12*log2(hz/440)`), velocity from loudness, dynamics pp..ff, and the same note tracker. It runs alongside speech on each speaker's live voice and on voice messages and audio files. Each utterance's notes are stored in its Nexus entry under `meta.midi` (`notes` with `midi, name, onset, dur, vel, dyn, hz`, plus `summary` and `count`). Posted transcript lines stay the same unless `MIDI_IN_TRANSCRIPT=1`, which adds `[Notes: A4 mf · ...]`. `!export` also DMs a `oroboro-session.mid` file. `MIDI_ENABLED` (default on) turns it off.
+
+## Voice E2EE (DAVE) receive fix
+Discord now end-to-end encrypts voice (DAVE). py-cord 2.8.1 already joins the call's MLS group as a normal member, so the bot holds the same keys every other member's client holds, but its receive path decrypted in the wrong order and silently dropped every frame. `oroboro/davefix.py` patches that path at startup, following the fixes on py-cord master (PR #3159 / #3185): transport decrypt -> strip the RTP header extension by its real length -> DAVE-decrypt the Opus frame for that speaker -> Opus decode. Unencrypted frames during a transition pass through. A frame that can't be decrypted yet is skipped, not fed to Opus. An Opus error on one frame uses packet-loss concealment instead of stopping the receiver. No VPN or outside service is involved.
+
+After `!join`, the host log (logger `oroboro.dave`) shows:
+- `DAVE receive fix applied (py-cord 2.8.1, davey 0.2.1)`, at startup
+- `DAVE session created (protocol v1, channel <id>); key package sent`
+- `DAVE session ready (epoch <n>, protocol v1, members <k>, privacy code <code>)`
+- `DAVE first decrypted frame from user <id> (ssrc <s>, <n> bytes, epoch <n>)`, once per speaker
+
+`!status` shows a "Voice E2EE (DAVE)" line with counters. `DAVE_FIX=off` turns the patch off (stock py-cord). `DAVE_FIX=force` applies it on another py-cord version.
+
+## Text and MIDI run in parallel
+Each speaker's decoded audio frame is handed to two workers at the same moment: the speech recognizer (Vosk) and the MIDI tracker. Each has its own thread and queue, so neither ever waits on the other. Both count the same frames on the same audio clock, so each utterance's notes line up with its words.
+
+## Loops & themes (`HIGHLIGHT_LOOPS`, on by default)
+The bot learns her recurring material from the Nexus itself. There are no keyword lists, and nothing is capped:
+- repeated phrases (word n-grams), weighted by rarity in her own speech and by Levy weight;
+- word co-occurrence theme clusters;
+- rhythm: syllables-per-word patterns, and a timing signature (length, syllable rate, gap);
+- recurring MIDI interval motifs.
+
+Each signal is scored against its own history. A line is marked only when its combined surprise beats the running mean + 0.5 sd of all earlier lines, so the bar adapts to the data. A marked line stays one line: the echoed phrase is **bold**, then a quiet `↺ N` (how many times it has come back) links to the message where it first appeared. When a melodic motif repeats, a short note like `· ♪ +2 +2 −4` is added. The link is stored in the Nexus as `meta.echo` (`phrase`, `refs` to earlier chronicle indices, `first`, `returns`, `z`, `motif`). Message links are stored as `{"type":"link"}` records, so the index rebuilds after a restart. `!loops` (or `!themes`) DMs a summary of the top phrases, theme clusters, rhythms and motifs, with jump links. `HIGHLIGHT_LOOPS=0` turns all of it off.
 
 ## Limits and risks
 - **CPU is the constraint.** Vosk small needs roughly 0.13 CPU-seconds per second of speech on a modern full core. A 25% CPU slice should keep up; Render's free tier has a much smaller CPU share and may lag behind during long speech. Latency after you pause is about 1 second (0.8 s silence timer plus decode) on an adequate host.

@@ -1,4 +1,4 @@
-"""Live voice receive.
+"""Live voice receive. Each speaker's decoded PCM fans out to speech (Vosk) and MIDI workers in parallel.
 
 py-cord 2.8 can receive voice (including Discord's DAVE end-to-end encryption). Its stock sinks are
 not usable in 2.8.1 (the reader asks sinks for walk_children / __sink_listeners__ that they lack),
@@ -57,8 +57,45 @@ class _Stream:
         self.last_audio = time.monotonic()
         self.midi = md.LiveAnalyzer() if sink.midi_enabled else None
         self.utt_start: float | None = None  # audio-clock second where the current utterance began
+        self.clock = 0.0  # seconds of this speaker's audio seen by the speech worker (same clock as MIDI's)
+        # Text and MIDI run side by side: write() hands the SAME decoded frame to both queues at once and
+        # each has its own worker thread, so neither ever waits on the other.
+        self.mq: "queue.Queue[bytes | None] | None" = queue.Queue() if self.midi is not None else None
         self._thread = threading.Thread(target=self._run, name=f"oroboro-stt-{uid}", daemon=True)
         self._thread.start()
+        if self.mq is not None:
+            self._mthread = threading.Thread(target=self._run_midi, name=f"oroboro-midi-{uid}", daemon=True)
+            self._mthread.start()
+
+    def put(self, pcm: bytes | None) -> None:
+        """Fan one frame out to both workers (text + MIDI) at the same moment."""
+        self.q.put(pcm)
+        if self.mq is not None:
+            self.mq.put(pcm)
+
+    def _run_midi(self) -> None:
+        s = self.sink
+        while not s._stop.is_set():
+            try:
+                pcm = self.mq.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if pcm is None:
+                break
+            frames = [pcm]
+            while len(frames) < 10:
+                try:
+                    nxt = self.mq.get_nowait()
+                except queue.Empty:
+                    break
+                if nxt is None:
+                    self.mq.put(None)
+                    break
+                frames.append(nxt)
+            try:
+                self.midi.feed(md.stereo48_to_mono(b"".join(frames)))
+            except Exception:
+                s.stats["midi_errors"] = s.stats.get("midi_errors", 0) + 1
 
     def info(self) -> dict:
         return {"speaker_id": self.uid, "speaker_name": self.name or str(self.uid)}
@@ -83,7 +120,10 @@ class _Stream:
             if self.midi is not None:
                 try:
                     t0 = self.utt_start if self.utt_start is not None else 0.0
-                    notes = [md.public_note(n, t0) for n in self.midi.take_between(t0, self.midi.clock)]
+                    t1 = self.clock
+                    mclock = self.midi.clock  # the MIDI worker's own progress on the same frames (no waiting)
+                    notes = [md.public_note(n, t0) for n in
+                             self.midi.take_between(t0, min(t1, mclock), flush=mclock <= t1 + 0.1)]
                 except Exception:
                     notes = None
                 self.utt_start = None
@@ -110,13 +150,9 @@ class _Stream:
                         break
                     frames.append(nxt)
                 raw = b"".join(frames)
-                if self.midi is not None:
-                    try:
-                        if not pending:
-                            self.utt_start = self.midi.clock
-                        self.midi.feed(md.stereo48_to_mono(raw))
-                    except Exception:
-                        s.stats["midi_errors"] = s.stats.get("midi_errors", 0) + 1
+                if not pending:
+                    self.utt_start = self.clock
+                self.clock += (len(raw) // 4) / 48000.0  # 48 kHz stereo int16 = 4 bytes per sample frame
                 mono = to_16k_mono(raw)
                 if not mono:
                     continue
@@ -191,7 +227,7 @@ class OwnerSink(Sink):
         if name:
             st.name = name
         st.last_audio = time.monotonic()
-        st.q.put(pcm)
+        st.put(pcm)  # same frame -> speech worker AND MIDI worker, in parallel
 
     def set_name(self, uid: int, name: str) -> None:
         st = self.streams.get(uid)
@@ -204,7 +240,7 @@ class OwnerSink(Sink):
             with self._lock:
                 for uid, st in list(self.streams.items()):
                     if len(self.streams) > 1 and now - st.last_audio > self.IDLE_STREAM_SECS and st.q.empty():
-                        st.q.put(None)
+                        st.put(None)
                         del self.streams[uid]
 
     def cleanup(self):
@@ -214,7 +250,7 @@ class OwnerSink(Sink):
         self._stop.set()
         with self._lock:
             for st in self.streams.values():
-                st.q.put(None)
+                st.put(None)
 
     def _emit(self, stream: _Stream, text: str, levels: list[float], samples: int, notes=None) -> None:
         text = (text or "").strip()

@@ -76,6 +76,7 @@ class Config:
     midi_in_transcript: bool # add a compact note summary to posted transcript lines, default off
     live_edit_seconds: float # minimum seconds between edits of that message (rate-limit friendly)
     stt_idle_unload_min: float  # free the speech model after this many idle minutes (0 = keep)
+    highlight_loops: bool = True  # mark lines that echo her earlier phrases / rhythms / motifs (↺ N)
 
     @property
     def nexus_path(self) -> Path:
@@ -125,4 +126,5 @@ def load() -> Config:
         midi_in_transcript=_flag("MIDI_IN_TRANSCRIPT", False),
         live_edit_seconds=max(1.0, _float("LIVE_EDIT_SECONDS", 1.5)),
         stt_idle_unload_min=_float("STT_IDLE_UNLOAD_MIN", 10.0),
+        highlight_loops=_flag("HIGHLIGHT_LOOPS", True),
     )
