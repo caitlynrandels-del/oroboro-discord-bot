@@ -424,13 +424,24 @@ def start_listening(vc) -> str | None:
     sink = OwnerSink(OWNER_ID, engine, asyncio.get_running_loop(), on_text, cfg.silence_flush,
                      on_partial=on_partial if cfg.live_partials else None,
                      midi_enabled=cfg.midi_enabled)
+    loop = asyncio.get_running_loop()
+    gid = vc.guild.id
+
+    def on_end(*a):  # py-cord 2.8.1 passes the error; newer py-cord passes the sink
+        exc = a[0] if a and isinstance(a[0], BaseException) else None
+        log.info("recording ended: %r", exc)
+        if sinks.get(gid) is sink:  # not ended on purpose (stop_listening/restart pop the sink first)
+            loop.call_soon_threadsafe(lambda: loop.create_task(restart_listening(gid, exc)))
+
+    sink.init(vc)  # bind the sink to the voice client before py-cord's receiver asks for sink.client
+    sinks[gid] = sink
     try:
-        vc.start_recording(sink, lambda exc: log.info("recording ended: %r", exc))
+        vc.start_recording(sink, on_end)
     except Exception as e:
+        sinks.pop(gid, None)
         sink.stop()
         log.warning("start_recording failed: %r", e)
         return f"{type(e).__name__}"
-    sinks[vc.guild.id] = sink
     try:
         asyncio.get_running_loop().create_task(davefix.report_after_join(vc))
     except Exception:
@@ -438,12 +449,52 @@ def start_listening(vc) -> str | None:
     return None
 
 
+_restarts: dict = {}
+
+
+async def restart_listening(gid: int, why) -> None:
+    """Recording ended without being asked to: start it again, with growing pauses so it can't busy-loop."""
+    st = _restarts.setdefault(gid, {"n": 0, "last": 0.0, "busy": False})
+    if st["busy"]:
+        return
+    now = asyncio.get_running_loop().time()
+    if now - st["last"] > 60:
+        st["n"] = 0
+    delay = min(2 ** st["n"], 60)
+    st["n"] += 1
+    st["last"] = now
+    st["busy"] = True
+    log.warning("voice recording stopped unexpectedly (%r); restarting in %ss (attempt %d)", why, delay, st["n"])
+    try:
+        await asyncio.sleep(delay)
+        guild = bot.get_guild(gid)
+        vc = guild.voice_client if guild else None
+        if vc is None or not vc.is_connected():
+            return
+        old = sinks.pop(gid, None)
+        if old:
+            old.stop()
+        try:
+            vc.stop_recording()
+        except Exception:
+            pass
+        problem = start_listening(vc)
+        if problem:
+            log.warning("voice recording restart failed: %s", problem)
+        else:
+            log.info("voice recording restarted")
+    finally:
+        st["busy"] = False
+    if sinks.get(gid) is None and (bot.get_guild(gid) and bot.get_guild(gid).voice_client):
+        asyncio.get_running_loop().create_task(restart_listening(gid, "restart failed"))
+
+
 def stop_listening(vc) -> None:
+    sink = sinks.pop(vc.guild.id, None)  # pop first: the end-of-recording callback then knows this stop is on purpose
     try:
         vc.stop_recording()
     except Exception:
         pass
-    sink = sinks.pop(vc.guild.id, None)
     if sink:
         sink.stop()
 

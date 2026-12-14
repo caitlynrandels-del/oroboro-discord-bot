@@ -96,6 +96,9 @@ def note_ready(dave) -> None:
 def dave_decrypt_frame(dave, uid, ssrc, payload: bytes, media_audio) -> bytes:
     """The DAVE step for one Opus frame. Returns the frame to decode, or b'' to skip it."""
     if dave is None or not getattr(dave, "ready", False):
+        if dave is not None and payload[-2:] == DAVE_MAGIC:
+            stats["skipped_undecryptable"] += 1   # E2EE frame but our keys are not active yet: never feed ciphertext to Opus
+            return b""
         stats["plain_no_dave"] += 1
         return payload
     note_ready(dave)
@@ -126,6 +129,52 @@ def dave_decrypt_frame(dave, uid, ssrc, payload: bytes, media_audio) -> bytes:
         log.info("DAVE first decrypted frame from user %s (ssrc %s, %d bytes, epoch %s)",
                  uid, ssrc, len(out), getattr(dave, "epoch", None))
     return out
+
+
+def _install_transition_shim(davey, vstate) -> str:
+    """davey >= 0.2: after a commit/welcome is accepted, prepare the transition; on execute, execute it.
+    Without this the session shows status=active but ready=False forever (py-cord 2.8.1 never calls them).
+    No-op for davey 0.1.x, which activates its keys by itself."""
+    DS = getattr(davey, "DaveSession", None)
+    if DS is None or not hasattr(DS, "prepare_transition"):
+        return ""
+    import struct
+    from discord.voice import gateway as vgw
+    GW, VCS = getattr(vgw, "VoiceWebSocket", None), getattr(vstate, "VoiceConnectionState", None)
+    if GW is None or VCS is None:
+        return ", transition shim unavailable"
+    active = davey.SessionStatus.active
+    orig_bin, orig_exec = GW.received_binary_message, VCS.execute_dave_transition
+
+    async def received_binary_message(self, msg):
+        op = msg[2] if len(msg) > 2 else None
+        session = getattr(self.state, "dave_session", None)
+        await orig_bin(self, msg)
+        if op in (29, 30) and session is not None and getattr(self.state, "dave_session", None) is session:
+            try:
+                if session.status == active:  # accepted (a rejected commit makes py-cord reinitialise the session)
+                    tid = struct.unpack_from(">H", msg, 3)[0]
+                    session.prepare_transition(tid, getattr(self.state, "dave_protocol_version", 0) or session.protocol_version)
+                    log.info("DAVE MLS %s processed (transition %s); keys prepared", "commit" if op == 29 else "welcome", tid)
+                    note_ready(session)
+            except Exception as e:
+                log.warning("DAVE prepare_transition failed: %r", e)
+
+    async def execute_dave_transition(self, transition, *a, **k):
+        session = getattr(self, "dave_session", None)
+        if session is not None:
+            try:
+                session.execute_transition(transition)
+            except Exception as e:
+                log.debug("DAVE execute_transition(%s) failed: %r", transition, e)
+        r = await orig_exec(self, transition, *a, **k)
+        if session is not None:
+            note_ready(session)
+        return r
+
+    GW.received_binary_message = received_binary_message
+    VCS.execute_dave_transition = execute_dave_transition
+    return ", davey>=0.2 transition shim on"
 
 
 def status() -> dict:
@@ -251,8 +300,9 @@ def apply() -> str:
             return True
     logging.getLogger(vreader.__name__).addFilter(_QuietSR())
 
+    shim = _install_transition_shim(davey, vstate)  # davey >= 0.2 needs prepare/execute_transition (py-cord never calls them)
     _state["applied"] = True
-    _state["reason"] = f"applied (py-cord {ver}, davey {getattr(davey, '__version__', '?')})"
+    _state["reason"] = f"applied (py-cord {ver}, davey {getattr(davey, '__version__', '?')}{shim})"
     log.info("DAVE receive fix applied (py-cord %s, davey %s)", ver, getattr(davey, "__version__", "?"))
     return _state["reason"]
 
@@ -274,5 +324,6 @@ async def report_after_join(vc, wait: float = 20.0) -> None:
     if dave is None or proto == 0:
         log.info("DAVE not used on this call (protocol %s); audio is transport-encrypted only", proto)
     else:
-        log.info("DAVE handshake still pending after %.0fs (status %s); frames pass through until keys arrive",
-                 wait, getattr(dave, "status", "?"))
+        log.warning("DAVE handshake NOT complete after %.0fs: status=%s ready=%s epoch=%s; encrypted frames are "
+                    "skipped until it is", wait, getattr(dave, "status", "?"), getattr(dave, "ready", "?"),
+                    getattr(dave, "epoch", None))

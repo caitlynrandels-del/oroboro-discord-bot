@@ -183,6 +183,13 @@ class OwnerSink(Sink):
     def walk_children(self):
         return iter(())
 
+    # py-cord 2.8.1's PacketDecoder / PacketRouter call these on every sink (its Sink base class lacks them)
+    def is_opus(self) -> bool:
+        return False  # we want decoded PCM, not raw Opus
+
+    def init(self, vc) -> None:
+        self.vc = vc  # 2.8.1's AudioReader never binds the sink to the VoiceClient; sink.client must not be None
+
     def __init__(self, owner_id: int | None, engine, loop: asyncio.AbstractEventLoop, on_text: TextCallback,
                  silence_flush: float = 0.8, on_partial: PartialCallback | None = None,
                  partial_every: float = 1.0, midi_enabled: bool = True):
@@ -205,7 +212,18 @@ class OwnerSink(Sink):
 
     # called from py-cord's packet-router thread for every decoded 20 ms frame
     def write(self, data, user):  # noqa: D401
+        try:
+            self._write(data, user)
+        except Exception:  # one odd frame must never take the receiver (and the recording) down
+            self.stats["errors"] += 1
+
+    def _write(self, data, user):
         uid = getattr(user, "id", user)
+        if uid is None:  # speaking event may have mapped the SSRC since the packet was queued
+            ssrc = getattr(getattr(data, "packet", None), "ssrc", None)
+            uid = (getattr(self.vc, "_ssrc_to_id", None) or {}).get(ssrc)
+            if uid is not None:
+                user = getattr(self.vc.guild, "get_member", lambda i: None)(uid) or user
         if uid is None:
             self.stats["unknown_dropped"] += 1
             return
