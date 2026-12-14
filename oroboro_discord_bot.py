@@ -11,6 +11,7 @@
 #                   transcribed and labelled "[time] Name: text". Bots are never transcribed.
 
 import asyncio
+import io
 import logging
 import os
 import tempfile
@@ -23,6 +24,8 @@ from oroboro import backup as bk
 from oroboro import config as cfgmod
 from oroboro.core import build_system
 from oroboro.health import start_health_server
+from oroboro import midi as md
+from oroboro.stt import find_ffmpeg
 from oroboro.poster import TranscriptPoster
 from oroboro.opusload import ensure_opus
 from oroboro.stt import VoskEngine, ensure_model
@@ -51,6 +54,7 @@ bot = commands.Bot(command_prefix=cfg.prefix, intents=intents, help_command=None
 OWNER_ID = cfg.owner_id
 OPEN_MODE = OWNER_ID is None
 sinks: dict = {}          # guild id -> OwnerSink
+midi_session: list = []   # notes of this run, for the .mid file sent with !export
 join_channels: dict = {}  # guild id -> default transcript channel id (where she ran !join / the voice channel's own chat)
 runtime_target: int | None = None  # set by !transcripts, stored in the Nexus (survives restarts)
 poster = TranscriptPoster(bot, lambda g: allowed_guild(g), edit_every=cfg.live_edit_seconds)
@@ -250,12 +254,18 @@ def looks_like_audio(att: discord.Attachment) -> bool:
     return (att.content_type or "").startswith("audio/") or att.filename.lower().endswith(AUDIO_EXT)
 
 
-async def transcribe_attachment(att: discord.Attachment) -> str:
+async def transcribe_attachment(att: discord.Attachment, midi_out: list | None = None) -> str:
     suffix = Path(att.filename).suffix or ".ogg"
     with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
         path = tmp.name
     try:
         await att.save(path)
+        if midi_out is not None and cfg.midi_enabled:
+            try:
+                notes = await asyncio.to_thread(md.analyse_file, path, find_ffmpeg())
+                midi_out.extend(md.public_note(n) for n in notes)
+            except Exception as e:
+                log.warning("midi analysis failed: %s", e)
         return await asyncio.to_thread(dictator.transcribe_audio_file, path)
     finally:
         try:
@@ -281,11 +291,15 @@ async def on_message(message):
     if not message.content.startswith(cfg.prefix):
         for att in message.attachments:
             if looks_like_audio(att):
-                text = await transcribe_attachment(att)
+                notes: list = []
+                text = await transcribe_attachment(att, notes)
+                meta = {"midi": {"notes": notes, "summary": md.compact(notes), "count": len(notes)}} if cfg.midi_enabled else None
                 entry = dictator.process_and_store(text, source="voice-message", speaker=message.author.display_name,
-                                                   speaker_id=message.author.id)
+                                                   meta=meta, speaker_id=message.author.id)
                 if entry:
-                    poster.submit(transcript_target(message.channel.id), label_for(message.author.display_name) + entry["text"], TZ)
+                    remember_notes(notes, message.author.id)
+                    poster.submit(transcript_target(message.channel.id),
+                                  label_for(message.author.display_name) + entry["text"] + midi_suffix(notes), TZ)
                 else:
                     try:
                         await message.add_reaction("\u2754")
@@ -303,6 +317,18 @@ async def on_message(message):
 # except `!status`, which reports it. Build the feature behind this flag when it is time.
 
 
+def midi_suffix(notes) -> str:
+    """Optional compact note summary behind MIDI_IN_TRANSCRIPT (off by default)."""
+    if cfg.midi_in_transcript and notes:
+        return "  [Notes: " + md.compact(notes) + "]"
+    return ""
+
+
+def remember_notes(notes, speaker_id) -> None:
+    for n in notes or []:
+        midi_session.append({**n, "speaker_id": speaker_id, "at": len(midi_session)})
+
+
 def label_for(name) -> str:
     """Open mode labels each line with the speaker; owner mode keeps plain lines."""
     return f"{name}: " if OPEN_MODE and name else ""
@@ -318,7 +344,9 @@ async def heard(guild_id, text, meta):
     entry = dictator.process_and_store(text, source="voice", speaker=sname or "Caitlyn", meta=meta,
                                        speaker_id=sid)  # Nexus first, immediately
     if entry:  # then the transcript line, as soon as the speaker pauses
-        await poster.final(target, entry["text"], TZ, key=sid, label=label_for(sname))
+        notes = (meta.get("midi") or {}).get("notes") or []
+        remember_notes(notes, sid)
+        await poster.final(target, entry["text"] + midi_suffix(notes), TZ, key=sid, label=label_for(sname))
 
 
 async def heard_partial(guild_id, text, info):
@@ -343,7 +371,8 @@ def start_listening(vc) -> str | None:
         await heard_partial(_gid, text, info)
 
     sink = OwnerSink(OWNER_ID, engine, asyncio.get_running_loop(), on_text, cfg.silence_flush,
-                     on_partial=on_partial if cfg.live_partials else None)
+                     on_partial=on_partial if cfg.live_partials else None,
+                     midi_enabled=cfg.midi_enabled)
     try:
         vc.start_recording(sink, lambda exc: log.info("recording ended: %r", exc))
     except Exception as e:
@@ -493,7 +522,37 @@ async def export_cmd(ctx):
         start = end
     if OWNER_ID is not None and ok:
         backup_state.set(max(backup_state.get(), start))
+    if cfg.midi_enabled and ok:
+        try:
+            notes = session_midi_notes()
+            if notes:
+                t0 = notes[0]["onset"]
+                data = md.write_mid([{"midi": n["midi"], "onset": max(0.0, n["onset"] - t0), "dur": n["dur"] or 0.2,
+                                      "vel": n["vel"]} for n in notes])
+                await ctx.author.send(content=f"Oroboro MIDI export, {len(notes)} notes",
+                                      file=discord.File(io.BytesIO(data), filename="oroboro-session.mid"))
+        except Exception as e:
+            log.warning("midi export failed: %r", e)
     await ack(ctx, ("\u2705" if sent else "\u2754") if ok else "\u274C")
+
+
+def session_midi_notes() -> list:
+    """All notes stored in the Nexus (voice + voice messages), in order, laid end to end on one timeline."""
+    out: list = []
+    t = 0.0
+    for rec in nexus.replay():
+        m = ((rec.get("meta") or {}).get("midi") or {}) if rec.get("type") == "chronicle" else {}
+        notes = m.get("notes") or []
+        if not notes:
+            continue
+        base = t
+        end = 0.0
+        for n in notes:
+            onset = base + float(n.get("onset") or 0)
+            out.append({**n, "onset": onset})
+            end = max(end, float(n.get("onset") or 0) + float(n.get("dur") or 0.2))
+        t = base + end + 0.25
+    return out
 
 
 # ---------- Run ----------

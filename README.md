@@ -117,6 +117,9 @@ Create a Python bot deployment, point it at the GitHub repo (or upload the files
 ## Live voice and libopus
 py-cord loads libopus lazily, so `discord.opus.is_loaded()` is False until the first decoder exists, even when libopus is installed. An earlier version checked that flag before listening and wrongly reported "libopus is not installed on this host". The bot now loads libopus itself before listening: `OPUS_LIB` if set, then the system lookup, then common library paths, then the libopus bundled in the `av` wheel (so it also works on a native Python host without apt). After the redeploy, type `!leave` then `!join` again.
 
+## MIDI transcriber (from Oroboro World)
+The bot reuses the MIDI transcriber from `oroboro-world-offline/index.html` (the `mdCore` pitch helpers and the "MIDI transcriber" block): YIN pitch + RMS loudness, pitch to MIDI note (`69 + 12*log2(hz/440)`), velocity from loudness, dynamics pp..ff, and the same note tracker. It runs alongside speech on each speaker's live voice and on voice messages and audio files. Each utterance's notes are stored in its Nexus entry under `meta.midi` (`notes` with `midi, name, onset, dur, vel, dyn, hz`, plus `summary` and `count`). Posted transcript lines stay the same unless `MIDI_IN_TRANSCRIPT=1`, which adds `[Notes: A4 mf · ...]`. `!export` also DMs a `oroboro-session.mid` file. `MIDI_ENABLED` (default on) turns it off.
+
 ## Limits and risks
 - **CPU is the constraint.** Vosk small needs roughly 0.13 CPU-seconds per second of speech on a modern full core. A 25% CPU slice should keep up; Render's free tier has a much smaller CPU share and may lag behind during long speech. Latency after you pause is about 1 second (0.8 s silence timer plus decode) on an adequate host.
 - **RAM:** about 250 MB process total with the model loaded. Fine for 512 MB, tight for 256 MB. The model unloads after `STT_IDLE_UNLOAD_MIN` idle minutes.

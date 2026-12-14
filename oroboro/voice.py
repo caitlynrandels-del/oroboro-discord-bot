@@ -24,6 +24,8 @@ from typing import Awaitable, Callable
 import numpy as np
 from discord.sinks import Sink
 
+from . import midi as md
+
 TextCallback = Callable[[str, dict], Awaitable[None]]
 PartialCallback = Callable[[str, dict], Awaitable[None]]
 
@@ -53,6 +55,8 @@ class _Stream:
         self.name: str | None = None
         self.q: "queue.Queue[bytes | None]" = queue.Queue()
         self.last_audio = time.monotonic()
+        self.midi = md.LiveAnalyzer() if sink.midi_enabled else None
+        self.utt_start: float | None = None  # audio-clock second where the current utterance began
         self._thread = threading.Thread(target=self._run, name=f"oroboro-stt-{uid}", daemon=True)
         self._thread.start()
 
@@ -75,7 +79,15 @@ class _Stream:
 
         def finish(result_json: str) -> None:
             nonlocal levels, pending, last_partial_text, samples
-            s._emit(self, json.loads(result_json).get("text", ""), levels, samples)
+            notes = None
+            if self.midi is not None:
+                try:
+                    t0 = self.utt_start if self.utt_start is not None else 0.0
+                    notes = [md.public_note(n, t0) for n in self.midi.take_between(t0, self.midi.clock)]
+                except Exception:
+                    notes = None
+                self.utt_start = None
+            s._emit(self, json.loads(result_json).get("text", ""), levels, samples, notes)
             levels, pending, last_partial_text, samples = [], False, "", 0
 
         try:
@@ -97,7 +109,15 @@ class _Stream:
                     if nxt is None:
                         break
                     frames.append(nxt)
-                mono = to_16k_mono(b"".join(frames))
+                raw = b"".join(frames)
+                if self.midi is not None:
+                    try:
+                        if not pending:
+                            self.utt_start = self.midi.clock
+                        self.midi.feed(md.stereo48_to_mono(raw))
+                    except Exception:
+                        s.stats["midi_errors"] = s.stats.get("midi_errors", 0) + 1
+                mono = to_16k_mono(raw)
                 if not mono:
                     continue
                 levels.append(level_dbfs(mono))
@@ -129,7 +149,7 @@ class OwnerSink(Sink):
 
     def __init__(self, owner_id: int | None, engine, loop: asyncio.AbstractEventLoop, on_text: TextCallback,
                  silence_flush: float = 0.8, on_partial: PartialCallback | None = None,
-                 partial_every: float = 1.0):
+                 partial_every: float = 1.0, midi_enabled: bool = True):
         super().__init__()
         self.owner_id = owner_id          # None = open mode
         self.engine = engine
@@ -138,6 +158,7 @@ class OwnerSink(Sink):
         self.silence_flush = silence_flush
         self.on_partial = on_partial
         self.partial_every = partial_every
+        self.midi_enabled = midi_enabled
         self.stats = {"owner_frames": 0, "other_frames_dropped": 0, "unknown_dropped": 0, "bot_dropped": 0,
                       "lines": 0, "errors": 0}
         self.streams: dict[int, _Stream] = {}
@@ -195,7 +216,7 @@ class OwnerSink(Sink):
             for st in self.streams.values():
                 st.q.put(None)
 
-    def _emit(self, stream: _Stream, text: str, levels: list[float], samples: int) -> None:
+    def _emit(self, stream: _Stream, text: str, levels: list[float], samples: int, notes=None) -> None:
         text = (text or "").strip()
         info = stream.info()
         if not text:
@@ -208,5 +229,7 @@ class OwnerSink(Sink):
             "secs": round(samples / 16000, 1),
             "stt": "vosk-small-en-us",
         }
+        if notes is not None:
+            meta["midi"] = {"notes": notes, "summary": md.compact(notes), "count": len(notes)}
         self.stats["lines"] += 1
         asyncio.run_coroutine_threadsafe(self.on_text(text, meta), self.loop)

@@ -72,6 +72,8 @@ class Config:
     port: int | None         # set by Render for web services -> health endpoint
     silence_flush: float     # seconds of quiet that close a spoken line (live latency after a pause)
     live_partials: bool      # show in-progress words by editing one live message
+    midi_enabled: bool       # MIDI transcriber (pitch + loudness) alongside speech, default on
+    midi_in_transcript: bool # add a compact note summary to posted transcript lines, default off
     live_edit_seconds: float # minimum seconds between edits of that message (rate-limit friendly)
     stt_idle_unload_min: float  # free the speech model after this many idle minutes (0 = keep)
 
@@ -119,6 +121,8 @@ def load() -> Config:
         port=_int("PORT"),
         silence_flush=_float("SILENCE_FLUSH", 0.8),
         live_partials=_flag("LIVE_PARTIALS", True),
+        midi_enabled=_flag("MIDI_ENABLED", True),
+        midi_in_transcript=_flag("MIDI_IN_TRANSCRIPT", False),
         live_edit_seconds=max(1.0, _float("LIVE_EDIT_SECONDS", 1.5)),
         stt_idle_unload_min=_float("STT_IDLE_UNLOAD_MIN", 10.0),
     )
