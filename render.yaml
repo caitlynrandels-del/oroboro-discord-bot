@@ -16,11 +16,11 @@ services:
       - key: DISCORD_TOKEN
         sync: false        # you type it in Render's dashboard; never commit it
       - key: OWNER_ID
-        sync: false
+        sync: false        # optional: leave blank for open mode (anyone may use the bot)
       - key: GUILD_ID
-        sync: false
+        sync: false        # optional: leave blank to stay in every server
       - key: TRANSCRIPT_CHANNEL_ID
-        sync: false
+        sync: false        # optional
       - key: DATA_DIR
         value: /data
       - key: BACKUP_HOURS

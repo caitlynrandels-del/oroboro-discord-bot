@@ -217,7 +217,7 @@ class OroboroTranscriber:
         return any(k in low for k in CRITICAL_KEYWORDS)
 
     def add_entry(self, text: str, source: str = "discord", speaker: str = "Caitlyn",
-                  weight: float | None = None, meta: dict | None = None) -> dict:
+                  weight: float | None = None, meta: dict | None = None, speaker_id: int | None = None) -> dict:
         entry: dict[str, Any] = {
             "type": "chronicle",
             "timestamp": utcnow(),
@@ -226,6 +226,8 @@ class OroboroTranscriber:
             "speaker": speaker,
             "critical": self.is_critical(text),
         }
+        if speaker_id is not None:
+            entry["speaker_id"] = speaker_id
         if meta:
             entry["meta"] = _jsonable(meta)
         if weight is not None:
@@ -273,10 +275,10 @@ class OroboroDictator:
             return f"[transcription failed: {e}]"
 
     def process_and_store(self, text: str, source: str = "voice", speaker: str = "Caitlyn",
-                          meta: dict | None = None) -> dict | None:
+                          meta: dict | None = None, speaker_id: int | None = None) -> dict | None:
         text = (text or "").strip()
         if self.active and text and not text.startswith("[transcription failed"):
-            return self.transcriber.add_entry(text, source=source, speaker=speaker, meta=meta)
+            return self.transcriber.add_entry(text, source=source, speaker=speaker, meta=meta, speaker_id=speaker_id)
         return None
 
     # canonical name from oroboro-core.js

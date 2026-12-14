@@ -1,10 +1,13 @@
 """Configuration. Everything comes from environment variables; nothing is hard-coded.
 
-Required : DISCORD_TOKEN, OWNER_ID
-Optional : GUILD_ID, DATA_DIR, plus the tuning knobs below (see .env.example).
+Required : DISCORD_TOKEN
+Optional : OWNER_ID (unset = open mode: anyone may use the bot and every human speaker is transcribed),
+           GUILD_ID, TRANSCRIPT_CHANNEL_ID, DATA_DIR, plus the tuning knobs below (see .env.example).
+Blank values (for example an env var left empty in a hosting dashboard) count as unset.
 """
 from __future__ import annotations
 
+import logging
 import os
 import sys
 from dataclasses import dataclass
@@ -25,14 +28,22 @@ def _flag(name: str, default: bool) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
-def _int(name: str) -> int | None:
-    raw = (os.getenv(name) or "").strip()
+log = logging.getLogger("oroboro.config")
+
+
+def _int(name: str, strict: bool = False) -> int | None:
+    """Discord IDs. Blank = unset. A bad optional value is ignored (logged), never a crash."""
+    raw = (os.getenv(name) or "").strip().strip('"').strip("'").strip()
     if not raw:
         return None
-    try:
-        return int(raw)
-    except ValueError:
-        sys.exit(f"{name} must be a number (a Discord ID), got {raw!r}")
+    digits = raw[2:] if raw[:2] in ("<@", "<#") else raw
+    digits = digits.lstrip("@&!#").rstrip(">")
+    if digits.isdigit():
+        return int(digits)
+    if strict:
+        sys.exit(f"{name} must be a number, got {raw!r}")
+    log.warning("%s is not a Discord ID (%r); treating it as unset", name, raw)
+    return None
 
 
 def _float(name: str, default: float) -> float:
@@ -40,13 +51,14 @@ def _float(name: str, default: float) -> float:
     try:
         return float(raw) if raw else default
     except ValueError:
-        sys.exit(f"{name} must be a number, got {raw!r}")
+        log.warning("%s is not a number (%r); using default %s", name, raw, default)
+        return default
 
 
 @dataclass(frozen=True)
 class Config:
     token: str
-    owner_id: int
+    owner_id: int | None   # None = open mode
     guild_id: int | None
     transcript_channel_id: int | None  # where transcript lines are posted (optional)
     data_dir: Path
@@ -81,11 +93,16 @@ def load() -> Config:
     if not token:
         sys.exit("Set DISCORD_TOKEN (Discord Developer Portal -> Bot -> Reset Token).")
     if owner_id is None:
-        sys.exit("Set OWNER_ID to your Discord user ID. This bot only serves its owner and will not start without it.")
+        print("[config] OWNER_ID not set: running in open mode (anyone may use the bot; every human speaker is transcribed).", flush=True)
     guild_id = _int("GUILD_ID")
-    data_dir = Path(os.getenv("DATA_DIR") or "data").resolve()
-    data_dir.mkdir(parents=True, exist_ok=True)
-    model_dir = Path(os.getenv("MODEL_DIR") or Path(__file__).resolve().parent.parent / "models").resolve()
+    data_dir = Path((os.getenv("DATA_DIR") or "").strip() or "data").resolve()
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as e:  # e.g. DATA_DIR points somewhere not writable: fall back, never crash
+        log.warning("DATA_DIR %s is not writable (%s); using ./data", data_dir, e)
+        data_dir = Path("data").resolve()
+        data_dir.mkdir(parents=True, exist_ok=True)
+    model_dir = Path((os.getenv("MODEL_DIR") or "").strip() or Path(__file__).resolve().parent.parent / "models").resolve()
     return Config(
         token=token,
         owner_id=owner_id,
@@ -94,7 +111,7 @@ def load() -> Config:
         data_dir=data_dir,
         model_dir=model_dir,
         model_url=(os.getenv("VOSK_MODEL_URL") or DEFAULT_MODEL_URL).strip(),
-        prefix=os.getenv("COMMAND_PREFIX") or "!",
+        prefix=(os.getenv("COMMAND_PREFIX") or "").strip() or "!",
         backup_hours=_float("BACKUP_HOURS", 6.0),
         auto_follow=_flag("AUTO_FOLLOW", False),
         leave_other_guilds=_flag("LEAVE_OTHER_GUILDS", guild_id is not None),

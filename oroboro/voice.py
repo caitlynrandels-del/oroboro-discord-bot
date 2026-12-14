@@ -1,13 +1,15 @@
-"""Live voice receive, owner only.
+"""Live voice receive.
 
 py-cord 2.8 can receive voice (including Discord's DAVE end-to-end encryption). Its stock sinks are
 not usable in 2.8.1 (the reader asks sinks for walk_children / __sink_listeners__ that they lack),
 so this is a small self-contained sink that provides them.
 
-Privacy rules enforced here:
-  * audio from anyone but OWNER_ID is dropped the instant it arrives: never buffered, never transcribed;
-  * audio whose speaker is unknown is dropped too (we cannot prove it is the owner);
-  * only transcripts (text + loudness) are kept, never the raw audio.
+Two modes:
+  * OWNER_ID set  : audio from anyone but OWNER_ID is dropped the instant it arrives: never buffered,
+                    never transcribed. Audio whose speaker is unknown is dropped too.
+  * open mode (OWNER_ID unset): every human speaker is transcribed, each with their own streaming
+                    recognizer, and each line carries the speaker's id and display name.
+Bots are never transcribed. Only transcripts (text + loudness) are kept, never the raw audio.
 """
 from __future__ import annotations
 
@@ -23,7 +25,7 @@ import numpy as np
 from discord.sinks import Sink
 
 TextCallback = Callable[[str, dict], Awaitable[None]]
-PartialCallback = Callable[[str], Awaitable[None]]
+PartialCallback = Callable[[str, dict], Awaitable[None]]
 
 
 def to_16k_mono(pcm48_stereo: bytes) -> bytes:
@@ -42,79 +44,46 @@ def level_dbfs(mono16: bytes) -> float:
     return round(20 * math.log10(max(rms, 1.0) / 32768.0), 1)
 
 
-class OwnerSink(Sink):
-    # attributes the py-cord 2.8 reader looks for on any sink
-    __sink_listeners__: list = []
+class _Stream:
+    """One speaker: a queue of frames and a worker thread with its own streaming recognizer."""
 
-    def walk_children(self):
-        return iter(())
-
-    def __init__(self, owner_id: int, engine, loop: asyncio.AbstractEventLoop, on_text: TextCallback,
-                 silence_flush: float = 0.8, on_partial: PartialCallback | None = None,
-                 partial_every: float = 1.0):
-        super().__init__()
-        self.owner_id = owner_id
-        self.engine = engine
-        self.loop = loop
-        self.on_text = on_text
-        self.silence_flush = silence_flush
-        self.on_partial = on_partial
-        self.partial_every = partial_every
+    def __init__(self, sink: "OwnerSink", uid: int):
+        self.sink = sink
+        self.uid = uid
+        self.name: str | None = None
         self.q: "queue.Queue[bytes | None]" = queue.Queue()
-        self.stats = {"owner_frames": 0, "other_frames_dropped": 0, "unknown_dropped": 0, "lines": 0, "errors": 0}
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._run, name="oroboro-owner-stt", daemon=True)
+        self.last_audio = time.monotonic()
+        self._thread = threading.Thread(target=self._run, name=f"oroboro-stt-{uid}", daemon=True)
         self._thread.start()
 
-    # called from py-cord's packet-router thread for every decoded 20 ms frame
-    def write(self, data, user):  # noqa: D401
-        uid = getattr(user, "id", user)
-        if uid is None:
-            self.stats["unknown_dropped"] += 1
-            return
-        if uid != self.owner_id:
-            self.stats["other_frames_dropped"] += 1
-            return
-        pcm = getattr(data, "pcm", data)
-        if pcm:
-            self.stats["owner_frames"] += 1
-            self.q.put(pcm)
+    def info(self) -> dict:
+        return {"speaker_id": self.uid, "speaker_name": self.name or str(self.uid)}
 
-    def cleanup(self):
-        self.stop()
-
-    def stop(self) -> None:
-        self._stop.set()
-        self.q.put(None)
-
-    # Live speech worker: audio is streamed into Vosk as it arrives (about every 100 ms). A finished
-    # utterance is emitted when Vosk's endpointer fires or after `silence_flush` seconds without audio
-    # (Discord stops sending packets while you are quiet, so that timer is the usual trigger).
     def _run(self) -> None:
+        s = self.sink
         try:
-            rec = self.engine.new_recognizer()
+            rec = s.engine.new_recognizer()
         except Exception:
-            self.stats["errors"] += 1
+            s.stats["errors"] += 1
             return
         levels: list[float] = []
         samples = 0
-        started = None
         last = time.monotonic()
         last_partial = 0.0
         last_partial_text = ""
         pending = False
 
         def finish(result_json: str) -> None:
-            nonlocal levels, started, pending, last_partial_text, samples
-            self._emit(json.loads(result_json).get("text", ""), levels, samples)
-            levels, started, pending, last_partial_text, samples = [], None, False, "", 0
+            nonlocal levels, pending, last_partial_text, samples
+            s._emit(self, json.loads(result_json).get("text", ""), levels, samples)
+            levels, pending, last_partial_text, samples = [], False, "", 0
 
         try:
-            while not self._stop.is_set():
+            while not s._stop.is_set():
                 try:
                     pcm = self.q.get(timeout=0.2)
                 except queue.Empty:
-                    if pending and time.monotonic() - last > self.silence_flush:
+                    if pending and time.monotonic() - last > s.silence_flush:
                         finish(rec.FinalResult())
                     continue
                 if pcm is None:
@@ -126,37 +95,114 @@ class OwnerSink(Sink):
                     except queue.Empty:
                         break
                     if nxt is None:
-                        self._stop.set()
                         break
                     frames.append(nxt)
                 mono = to_16k_mono(b"".join(frames))
                 if not mono:
                     continue
-                started = started or time.time()
                 levels.append(level_dbfs(mono))
                 samples += len(mono) // 2
                 last, pending = time.monotonic(), True
                 if rec.AcceptWaveform(mono):
                     finish(rec.Result())
-                elif self.on_partial and time.monotonic() - last_partial >= self.partial_every:
+                elif s.on_partial and time.monotonic() - last_partial >= s.partial_every:
                     last_partial = time.monotonic()
                     p = json.loads(rec.PartialResult()).get("partial", "").strip()
                     if p and p != last_partial_text:
                         last_partial_text = p
-                        asyncio.run_coroutine_threadsafe(self.on_partial(p), self.loop)
+                        asyncio.run_coroutine_threadsafe(s.on_partial(p, self.info()), s.loop)
             if pending:
                 finish(rec.FinalResult())
         except Exception:
-            self.stats["errors"] += 1
+            s.stats["errors"] += 1
         finally:
-            self.engine.release()
+            s.engine.release()
 
-    def _emit(self, text: str, levels: list[float], samples: int) -> None:
+
+class OwnerSink(Sink):
+    # attributes the py-cord 2.8 reader looks for on any sink
+    __sink_listeners__: list = []
+    IDLE_STREAM_SECS = 120  # open mode: free a speaker's recognizer after this long silent
+
+    def walk_children(self):
+        return iter(())
+
+    def __init__(self, owner_id: int | None, engine, loop: asyncio.AbstractEventLoop, on_text: TextCallback,
+                 silence_flush: float = 0.8, on_partial: PartialCallback | None = None,
+                 partial_every: float = 1.0):
+        super().__init__()
+        self.owner_id = owner_id          # None = open mode
+        self.engine = engine
+        self.loop = loop
+        self.on_text = on_text
+        self.silence_flush = silence_flush
+        self.on_partial = on_partial
+        self.partial_every = partial_every
+        self.stats = {"owner_frames": 0, "other_frames_dropped": 0, "unknown_dropped": 0, "bot_dropped": 0,
+                      "lines": 0, "errors": 0}
+        self.streams: dict[int, _Stream] = {}
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._janitor = threading.Thread(target=self._sweep, name="oroboro-stt-janitor", daemon=True)
+        self._janitor.start()
+
+    # called from py-cord's packet-router thread for every decoded 20 ms frame
+    def write(self, data, user):  # noqa: D401
+        uid = getattr(user, "id", user)
+        if uid is None:
+            self.stats["unknown_dropped"] += 1
+            return
+        if getattr(user, "bot", False):
+            self.stats["bot_dropped"] += 1
+            return
+        if self.owner_id is not None and uid != self.owner_id:
+            self.stats["other_frames_dropped"] += 1
+            return
+        pcm = getattr(data, "pcm", data)
+        if not pcm:
+            return
+        self.stats["owner_frames"] += 1
+        with self._lock:
+            st = self.streams.get(uid)
+            if st is None:
+                st = self.streams[uid] = _Stream(self, uid)
+        name = getattr(user, "display_name", None) or getattr(user, "name", None)
+        if name:
+            st.name = name
+        st.last_audio = time.monotonic()
+        st.q.put(pcm)
+
+    def set_name(self, uid: int, name: str) -> None:
+        st = self.streams.get(uid)
+        if st is not None and name:
+            st.name = name
+
+    def _sweep(self) -> None:
+        while not self._stop.wait(15):
+            now = time.monotonic()
+            with self._lock:
+                for uid, st in list(self.streams.items()):
+                    if len(self.streams) > 1 and now - st.last_audio > self.IDLE_STREAM_SECS and st.q.empty():
+                        st.q.put(None)
+                        del self.streams[uid]
+
+    def cleanup(self):
+        self.stop()
+
+    def stop(self) -> None:
+        self._stop.set()
+        with self._lock:
+            for st in self.streams.values():
+                st.q.put(None)
+
+    def _emit(self, stream: _Stream, text: str, levels: list[float], samples: int) -> None:
         text = (text or "").strip()
+        info = stream.info()
         if not text:
-            asyncio.run_coroutine_threadsafe(self.on_text("", {}), self.loop)  # lets the poster clear a stale live line
+            asyncio.run_coroutine_threadsafe(self.on_text("", info), self.loop)  # lets the poster clear a stale live line
             return
         meta = {
+            **info,
             "level_db": round(sum(levels) / len(levels), 1) if levels else None,
             "peak_db": max(levels) if levels else None,
             "secs": round(samples / 16000, 1),

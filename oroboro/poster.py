@@ -63,7 +63,7 @@ class TranscriptPoster:
         self.batch_seconds = batch_seconds
         self.min_gap = min_gap
         self.edit_every = edit_every
-        self.live: dict[int, dict] = {}  # channel id -> {"msg", "text", "sent_text", "at"}
+        self.live: dict[tuple, dict] = {}  # (channel id, speaker key) -> {"msg", "text", "sent_text", "at"}
         self._live_lock = asyncio.Lock()
         self.buf: dict[int, list[str]] = {}
         self.event = asyncio.Event()
@@ -78,25 +78,28 @@ class TranscriptPoster:
             self._live_task = loop.create_task(self._run_live())
 
     # -- live (partial) message
-    def partial(self, channel_id: int | None, text: str, tz=None) -> None:
+    def partial(self, channel_id: int | None, text: str, tz=None, key=None, label: str = "") -> None:
         if channel_id is None or not text:
             return
-        st = self.live.setdefault(channel_id, {"msg": None, "text": "", "sent_text": "", "at": 0.0})
-        st["text"] = f"{stamp(tz)} {text} \u2026"[:LIMIT]
+        k = (channel_id, key)
+        st = self.live.setdefault(k, {"msg": None, "text": "", "sent_text": "", "at": 0.0})
+        st["text"] = f"{stamp(tz)} {label}{text} \u2026"[:LIMIT]
 
-    async def final(self, channel_id: int | None, text: str, tz=None) -> None:
-        """A finished utterance. Turns the live message into the final line, or queues a normal line."""
+    async def final(self, channel_id: int | None, text: str, tz=None, key=None, label: str = "") -> None:
+        """A finished utterance. Turns that speaker's live message into the final line, or queues a normal line."""
         if channel_id is None:
             return
+        line = f"{label}{text}" if text else ""
         async with self._live_lock:
-            st = self.live.pop(channel_id, None)
+            st = self.live.pop((channel_id, key), None)
             msg = st["msg"] if st else None
             if msg is not None:
                 try:
                     if text:
-                        await msg.edit(content=split_line(f"{stamp(tz)} {text}")[0])
-                        if len(f"{stamp(tz)} {text}") > LIMIT:
-                            self.submit(channel_id, f"(cont.) {text[LIMIT - 40:]}", tz)
+                        full = f"{stamp(tz)} {line}"
+                        await msg.edit(content=split_line(full)[0])
+                        if len(full) > LIMIT:
+                            self.submit(channel_id, f"(cont.) {line[LIMIT - 40:]}", tz)
                     else:
                         await msg.delete()  # nothing intelligible: remove our own live line
                     self.posted += 1 if text else 0
@@ -104,17 +107,18 @@ class TranscriptPoster:
                 except Exception as e:
                     self.last_error = f"{type(e).__name__}"
                     log.warning("live finalize failed: %r", e)
-        self.submit(channel_id, text, tz)
+        self.submit(channel_id, line, tz)
 
     async def _run_live(self) -> None:
         while True:
             await asyncio.sleep(0.4)
             now = asyncio.get_running_loop().time()
-            for cid, st in list(self.live.items()):
+            for k, st in list(self.live.items()):
+                cid = k[0]
                 if st["text"] == st["sent_text"] or now - st["at"] < self.edit_every:
                     continue
                 async with self._live_lock:
-                    if self.live.get(cid) is not st:
+                    if self.live.get(k) is not st:
                         continue
                     try:
                         if st["msg"] is None:

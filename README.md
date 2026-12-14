@@ -13,14 +13,27 @@ Speculative modeling only. Not medical, legal, or operational advice.
 - **It never talks back.** No replies, no acknowledgements, no commentary, no TTS. The only things it posts are transcript lines. Command answers go to your DMs or are a reaction on your command message. The future self-posting hook (`SELF_POST_ENABLED`) is off and has no behavior yet.
 - **Nothing leaves the box.** Speech-to-text is local (Vosk). No outside LLM or AI/speech API. The only network traffic is Discord, plus a one-time download of the 40 MB speech model if it isn't baked in.
 
-### Strictly your system
-- Every command and every listener ignores everyone except `OWNER_ID` (strangers get no reply at all). The bot will not start without `OWNER_ID`.
-- Only **your** audio is transcribed. Other people's audio is dropped on arrival: never buffered, never transcribed, never stored. Audio from an unidentified speaker is dropped too. Raw audio is never kept, only the text.
-- DMs: only yours are read. If `GUILD_ID` is set, the bot ignores other servers and leaves any server that isn't `GUILD_ID`.
+### Two modes: owner-only, or open
+`DISCORD_TOKEN` is the only required setting. `OWNER_ID`, `GUILD_ID` and `TRANSCRIPT_CHANNEL_ID` are optional, and a blank value counts as unset.
+
+**`OWNER_ID` set: owner-only mode (as before)**
+- Every command and every listener ignores everyone except `OWNER_ID` (strangers get no reply at all).
+- Only **your** audio is transcribed. Other people's audio is dropped on arrival: never buffered, never transcribed, never stored. Audio from an unidentified speaker is dropped too.
+- DMs: only yours are read. Transcript lines look like `[time] text`.
+
+**`OWNER_ID` unset or blank: open mode (the default on Render if you leave it empty)**
+- Anyone can run the commands. Command acknowledgements go to the person who ran them (a reaction, or a DM if the reaction fails). `!status` and `!export` DM that person.
+- Every **human** speaker in the voice channel is transcribed, each with their own recognizer. Lines are labelled with the speaker: `[time] Name: text`. The speaker's ID and display name are stored in the Nexus (`speaker_id`, `speaker`).
+- Bots are never transcribed, and audio from an unidentified speaker is dropped.
+- Everyone's text messages and voice messages are logged/transcribed.
+- Anyone who can run `!export` can download the whole log, and anyone can change the transcript channel with `!transcripts`. Only leave it open if that's acceptable.
+- The automatic DM backups and restore only run in owner mode (they need a known owner to DM). Use `!export` to save the log yourself.
+
+Both modes: if `GUILD_ID` is set, the bot ignores other servers and leaves any server that isn't `GUILD_ID`. If `GUILD_ID` is unset, it stays in every server it is invited to.
 - Transcript posts use "no mentions" so spoken words can never ping anyone.
 - Keep **Public Bot** off in the Developer Portal so nobody else can invite it.
 
-## Commands (owner only)
+## Commands (owner only when OWNER_ID is set; anyone in open mode)
 
 | Command | What it does |
 |---|---|
@@ -73,12 +86,12 @@ The Nexus is `DATA_DIR/nexus.jsonl`: one JSON record per line, appended only, ne
 4. Invite the bot with this link (put your Application ID in):
    `https://discord.com/oauth2/authorize?client_id=YOUR_APP_ID&scope=bot&permissions=1117248`
    (permissions: View Channels, Send Messages, Add Reactions, Read Message History, Connect.) Pick your server.
-5. In the Discord app: Settings → Advanced → **Developer Mode on**. Then profile → ⋯ → **Copy User ID** (= `OWNER_ID`). Long-press your server icon → **Copy Server ID** (= `GUILD_ID`). Long-press a text channel → **Copy Channel ID** (= `TRANSCRIPT_CHANNEL_ID`, optional).
+5. Only needed for owner-only mode: in the Discord app: Settings → Advanced → **Developer Mode on**. Then profile → ⋯ → **Copy User ID** (= `OWNER_ID`). Long-press your server icon → **Copy Server ID** (= `GUILD_ID`). Long-press a text channel → **Copy Channel ID** (= `TRANSCRIPT_CHANNEL_ID`, optional).
 
 ### 2a. Host on Render (free web service)
 1. In your phone browser open render.com → sign up with GitHub (it may ask for a card even on free).
 2. New + → **Blueprint** → choose `caitlynrandels-del/oroboro-discord-bot` (after the PR is merged, or pick the PR branch) → apply. It reads `render.yaml` (Docker, free plan).
-3. When asked, fill `DISCORD_TOKEN`, `OWNER_ID`, `GUILD_ID` (optional `TRANSCRIPT_CHANNEL_ID`).
+3. When asked, fill `DISCORD_TOKEN`. `OWNER_ID`, `GUILD_ID` and `TRANSCRIPT_CHANNEL_ID` can be left blank (blank = open mode, see above).
 4. Wait for "Live". Copy the service URL (`https://….onrender.com`).
 5. **Keep it awake:** a free web service sleeps after 15 minutes without web traffic, which disconnects the bot. In a mobile browser create a free monitor at UptimeRobot (or cron-job.org) hitting `<your URL>/health` every 5 minutes.
 
@@ -94,6 +107,12 @@ Create a Python bot deployment, point it at the GitHub repo (or upload the files
 4. Post a Discord voice message in the text channel: its transcript is posted.
 5. `!export` and check your DMs for the .jsonl.gz file.
 6. Ask a friend to say something in the same voice channel: nothing should appear.
+
+## If a Render deploy fails
+- The bot binds `/health` on `0.0.0.0:$PORT` before loading the speech model or logging in to Discord.
+- A rejected token no longer crashes the process: the log says `[login] Discord rejected DISCORD_TOKEN`, and `/health` keeps answering. Fix the token in Render → Environment, then redeploy.
+- Missing `OWNER_ID` is fine now. Earlier versions exited at startup when it was blank.
+- Check the deploy log in Render (service → Logs / Events) for the first error line.
 
 ## Limits and risks
 - **CPU is the constraint.** Vosk small needs roughly 0.13 CPU-seconds per second of speech on a modern full core. A 25% CPU slice should keep up; Render's free tier has a much smaller CPU share and may lag behind during long speech. Latency after you pause is about 1 second (0.8 s silence timer plus decode) on an adequate host.

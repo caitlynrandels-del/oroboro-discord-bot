@@ -3,10 +3,12 @@
 # TRANSCRIPTION ONLY: it listens in voice, logs her text messages, transcribes her speech locally,
 # appends every transcript to the Nexus AND posts it to Discord as a plain line "[timestamp] text".
 # It never speaks, never replies, never comments. Control commands (join / leave / status / export /
-# transcripts) answer her by DM or a reaction, never with a chat message.
+# transcripts) answer the person who ran them by a reaction or a DM, never with a chat message.
 #
-# Config is environment-only (see .env.example): DISCORD_TOKEN, OWNER_ID, optional GUILD_ID, DATA_DIR.
-# Every command and listener ignores everyone except OWNER_ID.
+# Config is environment-only (see .env.example): DISCORD_TOKEN is the only required variable.
+# OWNER_ID set   -> owner-only mode: every command and listener ignores everyone except OWNER_ID.
+# OWNER_ID unset -> open mode: anyone may use the commands, every human speaker in voice is
+#                   transcribed and labelled "[time] Name: text". Bots are never transcribed.
 
 import asyncio
 import logging
@@ -46,6 +48,7 @@ intents.voice_states = True
 bot = commands.Bot(command_prefix=cfg.prefix, intents=intents, help_command=None)
 
 OWNER_ID = cfg.owner_id
+OPEN_MODE = OWNER_ID is None
 sinks: dict = {}          # guild id -> OwnerSink
 join_channels: dict = {}  # guild id -> default transcript channel id (where she ran !join / the voice channel's own chat)
 runtime_target: int | None = None  # set by !transcripts, stored in the Nexus (survives restarts)
@@ -74,10 +77,16 @@ def allowed_guild(guild) -> bool:
     return guild is None or cfg.guild_id is None or guild.id == cfg.guild_id
 
 
-# ---------- owner lock: every command, every listener ----------
+# ---------- access: owner-only when OWNER_ID is set, otherwise open to everyone ----------
+def is_allowed(user) -> bool:
+    if getattr(user, "bot", False):
+        return False
+    return OPEN_MODE or user.id == OWNER_ID
+
+
 @bot.check
 async def owner_only(ctx):
-    return ctx.author.id == OWNER_ID and allowed_guild(ctx.guild)
+    return is_allowed(ctx.author) and allowed_guild(ctx.guild)
 
 
 async def react(ctx, emoji):
@@ -89,11 +98,31 @@ async def react(ctx, emoji):
 
 
 async def dm_owner(text: str):
-    """Command answers go to her DMs, never to the channel."""
+    """Legacy name: DM the owner (owner mode only)."""
+    if OWNER_ID is None:
+        return
     try:
         await (await owner_dm()).send(text)
     except Exception as e:
         log.warning("could not DM owner: %s", e)
+
+
+async def dm_user(user, text: str) -> bool:
+    """Command answers go to the DMs of the person who ran the command, never to the channel."""
+    try:
+        await user.send(text)
+        return True
+    except Exception as e:
+        log.warning("could not DM %s: %s", getattr(user, "id", "?"), e)
+        return False
+
+
+async def ack(ctx, emoji: str) -> None:
+    """Quiet acknowledgement: a reaction on the command message; if that fails, a DM to the runner."""
+    try:
+        await ctx.message.add_reaction(emoji)
+    except Exception:
+        await dm_user(ctx.author, f"{emoji} {ctx.prefix}{ctx.command}")
 
 
 @bot.event
@@ -101,7 +130,7 @@ async def on_command_error(ctx, error):
     if isinstance(error, (commands.CheckFailure, commands.CommandNotFound)):
         return  # strangers (and typos) get no reply at all
     log.warning("command error: %r", error)
-    await react(ctx, "\u274C")
+    await ack(ctx, "\u274C")
 
 
 async def leave_foreign_guilds():
@@ -132,7 +161,8 @@ async def on_ready():
     poster.start()
     loop = asyncio.get_running_loop()
     loop.run_in_executor(None, _prefetch_model)
-    await restore_if_fresh()
+    if OWNER_ID is not None:
+        await restore_if_fresh()
     loop.create_task(_housekeeping())
 
 
@@ -150,7 +180,7 @@ async def _housekeeping():
         await asyncio.sleep(interval)
         ticks += 1
         engine.maybe_unload()
-        if cfg.backup_hours and ticks * interval >= cfg.backup_hours * 3600:
+        if OWNER_ID is not None and cfg.backup_hours and ticks * interval >= cfg.backup_hours * 3600:
             ticks = 0
             try:
                 await backup_now()
@@ -235,14 +265,15 @@ async def transcribe_attachment(att: discord.Attachment) -> str:
 
 @bot.event
 async def on_message(message):
-    if message.author.bot or message.author.id != OWNER_ID:
-        return  # owner only (DMs included)
+    if not is_allowed(message.author):
+        return  # owner only when OWNER_ID is set; bots never (DMs included)
     if not allowed_guild(message.guild):
         return
 
     # Store every message from you (silently)
     if message.content.strip():
-        transcriber.add_entry(message.content, source="text", speaker=message.author.display_name)
+        transcriber.add_entry(message.content, source="text", speaker=message.author.display_name,
+                              speaker_id=message.author.id)
 
     # Voice messages / audio files you post are transcribed locally, archived, and the transcript line
     # is posted like a live one. Nothing is said beyond the transcript itself.
@@ -250,9 +281,10 @@ async def on_message(message):
         for att in message.attachments:
             if looks_like_audio(att):
                 text = await transcribe_attachment(att)
-                entry = dictator.process_and_store(text, source="voice-message", speaker=message.author.display_name)
+                entry = dictator.process_and_store(text, source="voice-message", speaker=message.author.display_name,
+                                                   speaker_id=message.author.id)
                 if entry:
-                    poster.submit(transcript_target(message.channel.id), entry["text"], TZ)
+                    poster.submit(transcript_target(message.channel.id), label_for(message.author.display_name) + entry["text"], TZ)
                 else:
                     try:
                         await message.add_reaction("\u2754")
@@ -270,17 +302,29 @@ async def on_message(message):
 # except `!status`, which reports it. Build the feature behind this flag when it is time.
 
 
+def label_for(name) -> str:
+    """Open mode labels each line with the speaker; owner mode keeps plain lines."""
+    return f"{name}: " if OPEN_MODE and name else ""
+
+
 async def heard(guild_id, text, meta):
-    """A finished spoken line from the owner: into the Nexus, then mirrored to Discord as a transcript line."""
+    """A finished spoken line: into the Nexus, then mirrored to Discord as a transcript line."""
     target = transcript_target(join_channels.get(guild_id))
-    entry = dictator.process_and_store(text, source="voice", meta=meta)  # Nexus first, immediately
-    await poster.final(target, entry["text"] if entry else "", TZ)  # then the transcript line, as soon as she pauses
+    sid, sname = meta.get("speaker_id"), meta.get("speaker_name")
+    if not text:
+        await poster.final(target, "", TZ, key=sid)  # nothing intelligible: clear a stale live line
+        return
+    entry = dictator.process_and_store(text, source="voice", speaker=sname or "Caitlyn", meta=meta,
+                                       speaker_id=sid)  # Nexus first, immediately
+    if entry:  # then the transcript line, as soon as the speaker pauses
+        await poster.final(target, entry["text"], TZ, key=sid, label=label_for(sname))
 
 
-async def heard_partial(guild_id, text):
-    """In-progress words: shown by editing one live message (throttled). Never stored; only finals are."""
+async def heard_partial(guild_id, text, info):
+    """In-progress words: shown by editing one live message per speaker (throttled). Never stored; only finals are."""
     if cfg.live_partials:
-        poster.partial(transcript_target(join_channels.get(guild_id)), text, TZ)
+        poster.partial(transcript_target(join_channels.get(guild_id)), text, TZ, key=info.get("speaker_id"),
+                       label=label_for(info.get("speaker_name")))
 
 
 def start_listening(vc) -> str | None:
@@ -293,8 +337,8 @@ def start_listening(vc) -> str | None:
     async def on_text(text, meta, _gid=vc.guild.id):
         await heard(_gid, text, meta)
 
-    async def on_partial(text, _gid=vc.guild.id):
-        await heard_partial(_gid, text)
+    async def on_partial(text, info, _gid=vc.guild.id):
+        await heard_partial(_gid, text, info)
 
     sink = OwnerSink(OWNER_ID, engine, asyncio.get_running_loop(), on_text, cfg.silence_flush,
                      on_partial=on_partial if cfg.live_partials else None)
@@ -322,21 +366,26 @@ def stop_listening(vc) -> None:
 async def join(ctx):
     """Join your current voice channel and start transcribing you. Reacts instead of replying."""
     if not ctx.guild or not ctx.author.voice:
-        await react(ctx, "\u274C")
+        await ack(ctx, "\u274C")
         return
     channel = ctx.author.voice.channel
     join_channels[ctx.guild.id] = ctx.channel.id  # default transcript channel: where she ran !join
-    if ctx.voice_client:
-        await ctx.voice_client.move_to(channel)
-    else:
-        await channel.connect()
+    try:
+        if ctx.voice_client:
+            await ctx.voice_client.move_to(channel)
+        else:
+            await channel.connect()
+    except Exception as e:
+        log.warning("could not join voice: %r", e)
+        await ack(ctx, "\u274C")
+        return
     problem = start_listening(ctx.voice_client)
     if problem:
-        await dm_owner(f"Joined voice, but live listening did not start ({problem}). "
-                       "Voice messages and audio files you post are still transcribed.")
-        await react(ctx, "\u26A0\uFE0F")
+        await dm_user(ctx.author, f"Joined voice, but live listening did not start ({problem}). "
+                                  "Voice messages and audio files posted in chat are still transcribed.")
+        await ack(ctx, "\u26A0\uFE0F")
     else:
-        await react(ctx, "\U0001F442")
+        await ack(ctx, "\U0001F442")
 
 
 @bot.command()
@@ -344,18 +393,26 @@ async def leave(ctx):
     if ctx.voice_client:
         stop_listening(ctx.voice_client)
         await ctx.voice_client.disconnect()
-    await react(ctx, "\U0001F44B")
+    await ack(ctx, "\U0001F44B")
 
 
 @bot.event
 async def on_voice_state_update(member, before, after):
-    if member.id != OWNER_ID or not allowed_guild(member.guild):
+    if member.bot or not allowed_guild(member.guild):
         return
     vc = member.guild.voice_client
-    if vc and after.channel is None:  # you left voice: so do I
+    if OPEN_MODE:
+        # open mode: stay while any human is still in the bot's voice channel, leave when the last one goes
+        if vc and before.channel is not None and vc.channel.id == before.channel.id and after.channel != before.channel:
+            if not [m for m in vc.channel.members if not m.bot]:
+                stop_listening(vc)
+                await vc.disconnect()
+    elif member.id != OWNER_ID:
+        return
+    elif vc and after.channel is None:  # you left voice: so do I
         stop_listening(vc)
         await vc.disconnect()
-    elif cfg.auto_follow and after.channel is not None:
+    if not OPEN_MODE and cfg.auto_follow and after.channel is not None and member.id == OWNER_ID:
         if vc is None:
             vc = await after.channel.connect()
         elif vc.channel.id != after.channel.id:
@@ -371,10 +428,11 @@ async def status(ctx):
     voice = "off"
     if sink:
         s = sink.stats
-        voice = (f"on (frames from you {s['owner_frames']}, lines {s['lines']}, "
+        voice = (f"on (frames transcribed {s['owner_frames']}, lines {s['lines']}, "
                  f"others dropped {s['other_frames_dropped']}, errors {s['errors']})")
-    await dm_owner(
+    ok = await dm_user(ctx.author, 
         f"**Oroboro System Status**\n"
+        f"Mode: {'open (anyone may use it)' if OPEN_MODE else 'owner only'}\n"
         f"Chronicles: {len(transcriber.chronicles)}\n"
         f"Lexicon entries: {len(transcriber.lexicon)}\n"
         f"Levy total weight: {levy.total_weight:g}\n"
@@ -386,7 +444,7 @@ async def status(ctx):
         f"Self-posting: {'flag on, but not built yet' if cfg.self_post_enabled else 'off'}\n"
         f"Last entry: {transcriber.chronicles[-1]['text'][:80] if transcriber.chronicles else 'none'}"
     )
-    await react(ctx, "\u2705")
+    await ack(ctx, "\u2705" if ok else "\u26A0\uFE0F")
 
 
 @bot.command(name="transcripts")
@@ -401,33 +459,64 @@ async def transcripts_cmd(ctx, *, where: str = ""):
     else:
         digits = "".join(ch for ch in where if ch.isdigit())
         if not digits:
-            await react(ctx, "\u274C")
+            await ack(ctx, "\u274C")
             return
         target = int(digits)
         ch = ctx.guild.get_channel(target) if ctx.guild else None
         if ch is None:
-            await react(ctx, "\u274C")  # must be a channel in your server
+            await ack(ctx, "\u274C")  # must be a channel in your server
             return
     runtime_target = target
     nexus.register("transcript_channel", channel_id=target)
-    await react(ctx, "\u2705")
+    await ack(ctx, "\u2705")
 
 
 @bot.command(name="export")
 async def export_cmd(ctx):
-    """DM yourself the whole Nexus log (gzip JSONL, split into parts if large)."""
-    n = await backup_now(start=0)
-    await react(ctx, "\u2705" if n else "\u2754")
+    """DM the person who ran it the whole Nexus log (gzip JSONL, split into parts if large)."""
+    total = nexus.line_count()
+    start, sent, ok = 0, 0, True
+    while start < total:
+        blob, end = bk.make_segment(nexus, start, total)
+        if not blob:
+            break
+        try:
+            await ctx.author.send(content=f"Oroboro Nexus export, lines {start}-{end}",
+                                  file=discord.File(bk.as_file_bytes(blob), filename=bk.seg_name(start, end)))
+        except Exception as e:
+            log.warning("export DM failed: %r", e)
+            ok = False
+            break
+        sent += end - start
+        start = end
+    if OWNER_ID is not None and ok:
+        backup_state.set(max(backup_state.get(), start))
+    await ack(ctx, ("\u2705" if sent else "\u2754") if ok else "\u274C")
 
 
 # ---------- Run ----------
 async def main():
     runner = None
-    if cfg.port:  # Render web service: answer its health check from the first second
+    if cfg.port:  # Render web service: bind 0.0.0.0:$PORT before anything slow (model load, Discord login)
         runner = await start_health_server(cfg.port)
+        print(f"[health] listening on 0.0.0.0:{cfg.port}", flush=True)
+    delay = 15
     try:
-        async with bot:
-            await bot.start(cfg.token)
+        while True:
+            try:
+                async with bot:
+                    await bot.start(cfg.token)
+                break
+            except discord.LoginFailure:
+                # A wrong/revoked token can't fix itself. Keep /health up (so the host doesn't crash-loop
+                # the deploy) and retry slowly in case the token is replaced by a restart.
+                print("[login] Discord rejected DISCORD_TOKEN. Check the token in the host's environment "
+                      "variables (Developer Portal -> Bot -> Reset Token). Retrying in 5 minutes.", flush=True)
+                await asyncio.sleep(300)
+            except Exception as e:
+                print(f"[discord] connection problem: {type(e).__name__}: {e}. Retrying in {delay}s.", flush=True)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 300)
     finally:
         if runner:
             await runner.cleanup()
