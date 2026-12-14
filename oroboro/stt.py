@@ -35,13 +35,23 @@ def find_ffmpeg() -> str:
 def ensure_model(model_dir: Path, url: str) -> Path:
     """Return the model folder, downloading and unzipping it once if needed."""
     model_dir.mkdir(parents=True, exist_ok=True)
-    existing = [p for p in model_dir.iterdir() if p.is_dir() and (p / "am").exists()]
-    if existing:
+    existing = sorted(p for p in model_dir.iterdir() if p.is_dir() and (p / "am").exists())
+    want = url.rstrip("/").rsplit("/", 1)[-1].removesuffix(".zip")
+    for p in existing:
+        if p.name == want:
+            return p
+    if existing and not want.startswith("vosk-model"):
         return existing[0]
     zpath = model_dir / "model.zip"
     print(f"[stt] downloading speech model {url}", flush=True)
-    with urllib.request.urlopen(url, timeout=120) as r, zpath.open("wb") as f:
-        shutil.copyfileobj(r, f)
+    try:
+        with urllib.request.urlopen(url, timeout=120) as r, zpath.open("wb") as f:
+            shutil.copyfileobj(r, f)
+    except Exception:
+        if existing:  # offline but an older model is already here: keep working with it
+            print(f"[stt] download failed; using {existing[-1].name}", flush=True)
+            return existing[-1]
+        raise
     with zipfile.ZipFile(zpath) as z:
         z.extractall(model_dir)
     zpath.unlink(missing_ok=True)

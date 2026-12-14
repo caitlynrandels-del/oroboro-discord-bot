@@ -7,9 +7,9 @@ was already appended to the Nexus; this only mirrors it into the chosen channel.
 * splits anything over Discord's 2000-character limit (at word boundaries when it can);
 * sends with no mentions allowed, so spoken words can never ping anyone;
 * discord.py/py-cord already sleeps and retries on 429s; we also keep a minimum gap between sends;
-* LIVE: while she is speaking, one "live" message shows the in-progress words and is edited at most
-  once every `edit_every` seconds (default 1.5 s); when she pauses it is edited into the final line,
-  so each utterance is exactly one message and shows up as soon as she stops talking;
+* ONE UTTERANCE = ONE POST, sent once after the end of speech and NEVER edited (no live partials,
+  no "edited" tag). Each queued line is its own message; a follow-up note (loop/theme connection) is
+  queued right behind its line and goes out as its own separate message;
 * a failed send is logged and shown in !status, never raised: the Nexus already has the text.
 """
 from __future__ import annotations
@@ -24,8 +24,17 @@ log = logging.getLogger("oroboro.poster")
 LIMIT = 1900  # headroom under Discord's 2000-character message limit
 
 
+_ABBR = {"PST": "PT", "PDT": "PT", "MST": "MT", "MDT": "MT", "CST": "CT", "CDT": "CT", "EST": "ET", "EDT": "ET",
+         "AKST": "AKT", "AKDT": "AKT", "HST": "HT", "HDT": "HT"}
+
+
 def stamp(tz=None) -> str:
-    return datetime.now(tz or timezone.utc).strftime("[%b %d %H:%M:%S %Z]")
+    """Her local time, e.g. "[Dec 13 8:47 PM PT]" (zone from TIMEZONE / TRANSCRIPT_TZ, default Pacific)."""
+    d = datetime.now(tz or timezone.utc)
+    z = d.strftime("%Z") or "UTC"
+    z = _ABBR.get(z, z)
+    hour = d.hour % 12 or 12
+    return f"[{d.strftime('%b')} {d.day} {hour}:{d.strftime('%M')} {d.strftime('%p')} {z}]"
 
 
 def _notify(cb, msg) -> None:
@@ -71,87 +80,35 @@ class TranscriptPoster:
         self.allowed_guild = allowed_guild  # callable(guild) -> bool, keeps posts inside the owner's server
         self.batch_seconds = batch_seconds
         self.min_gap = min_gap
-        self.edit_every = edit_every
-        self.live: dict[tuple, dict] = {}  # (channel id, speaker key) -> {"msg", "text", "sent_text", "at"}
-        self._live_lock = asyncio.Lock()
-        self.buf: dict[int, list[str]] = {}
+        self.edit_every = edit_every  # kept for compatibility; nothing is edited any more
+        self.buf: dict[int, list[dict]] = {}
         self.event = asyncio.Event()
         self.posted = 0
         self.last_error: str | None = None
         self._task: asyncio.Task | None = None
-        self.callbacks: dict[int, list] = {}  # channel id -> [(line start, on_sent)] waiting for their message
 
     def start(self) -> None:
         if self._task is None:
-            loop = asyncio.get_running_loop()
-            self._task = loop.create_task(self._run())
-            self._live_task = loop.create_task(self._run_live())
+            self._task = asyncio.get_running_loop().create_task(self._run())
 
-    # -- live (partial) message
-    def partial(self, channel_id: int | None, text: str, tz=None, key=None, label: str = "") -> None:
-        if channel_id is None or not text:
-            return
-        k = (channel_id, key)
-        st = self.live.setdefault(k, {"msg": None, "text": "", "sent_text": "", "at": 0.0})
-        st["text"] = f"{stamp(tz)} {label}{text} \u2026"[:LIMIT]
+    def partial(self, *a, **k) -> None:
+        """Removed: live partials are no longer shown or edited. Kept only so old callers are harmless."""
+        return None
 
     async def final(self, channel_id: int | None, text: str, tz=None, key=None, label: str = "",
-                    on_sent=None) -> None:
-        """A finished utterance. Turns that speaker's live message into the final line, or queues a normal line."""
-        if channel_id is None:
-            return
-        line = f"{label}{text}" if text else ""
-        async with self._live_lock:
-            st = self.live.pop((channel_id, key), None)
-            msg = st["msg"] if st else None
-            if msg is not None:
-                try:
-                    if text:
-                        full = f"{stamp(tz)} {line}"
-                        await msg.edit(content=split_line(full)[0])
-                        _notify(on_sent, msg)
-                        if len(full) > LIMIT:
-                            self.submit(channel_id, f"(cont.) {line[LIMIT - 40:]}", tz)
-                    else:
-                        await msg.delete()  # nothing intelligible: remove our own live line
-                    self.posted += 1 if text else 0
-                    return
-                except Exception as e:
-                    self.last_error = f"{type(e).__name__}"
-                    log.warning("live finalize failed: %r", e)
-        self.submit(channel_id, line, tz, on_sent=on_sent)
+                    on_sent=None, follow=None) -> None:
+        """A finished utterance: posted once, as its own message, never edited."""
+        if channel_id is None or not text:
+            return  # nothing intelligible: nothing was posted, so nothing to clear
+        self.submit(channel_id, f"{label}{text}", tz, on_sent=on_sent, follow=follow)
 
-    async def _run_live(self) -> None:
-        while True:
-            await asyncio.sleep(0.4)
-            now = asyncio.get_running_loop().time()
-            for k, st in list(self.live.items()):
-                cid = k[0]
-                if st["text"] == st["sent_text"] or now - st["at"] < self.edit_every:
-                    continue
-                async with self._live_lock:
-                    if self.live.get(k) is not st:
-                        continue
-                    try:
-                        if st["msg"] is None:
-                            ch = await self._resolve(cid)
-                            st["msg"] = await ch.send(st["text"], allowed_mentions=discord.AllowedMentions.none())
-                        else:
-                            await st["msg"].edit(content=st["text"])
-                        st["sent_text"], st["at"] = st["text"], now
-                    except Exception as e:
-                        self.last_error = f"{type(e).__name__}"
-                        st["at"] = now
-                        log.warning("live edit failed: %r", e)
-
-    def submit(self, channel_id: int | None, text: str, tz=None, on_sent=None) -> None:
-        """Queue a line. on_sent(message) is called once the message holding it exists (for jump links)."""
+    def submit(self, channel_id: int | None, text: str, tz=None, on_sent=None, follow=None) -> None:
+        """Queue a line as its own message. on_sent(message) runs once it exists (for jump links).
+        follow() -> str | None runs after the line is posted; its text is posted as a separate message."""
         if channel_id is None or not text:
             return
-        line = f"{stamp(tz)} {text}"
-        self.buf.setdefault(channel_id, []).append(line)
-        if on_sent is not None:
-            self.callbacks.setdefault(channel_id, []).append((split_line(line)[0][:300], on_sent))
+        self.buf.setdefault(channel_id, []).append(
+            {"line": f"{stamp(tz)} {text}", "on_sent": on_sent, "follow": follow})
         self.event.set()
 
     async def _resolve(self, channel_id: int):
@@ -160,29 +117,44 @@ class TranscriptPoster:
             raise PermissionError("channel is outside the owner's server")
         return ch
 
+    async def _post_pieces(self, ch, text: str, what: str):
+        sent = None
+        for piece in split_line(text):
+            try:
+                m = await ch.send(piece, allowed_mentions=discord.AllowedMentions.none())
+                sent = sent or m
+                self.posted += 1
+                self.last_error = None
+            except Exception as e:
+                self.last_error = f"{type(e).__name__}"
+                log.warning("%s post failed: %r", what, e)
+            await asyncio.sleep(self.min_gap)
+        return sent
+
     async def _run(self) -> None:
         while True:
             await self.event.wait()
-            await asyncio.sleep(self.batch_seconds)  # let nearby lines join the same message
+            await asyncio.sleep(self.batch_seconds)
             self.event.clear()
             work, self.buf = self.buf, {}
-            for cid, lines in work.items():
+            for cid, items in work.items():
                 try:
                     ch = await self._resolve(cid)
                 except Exception as e:
                     self.last_error = f"channel {cid}: {type(e).__name__}"
                     log.warning("transcript channel unavailable: %r", e)
                     continue
-                for chunk in pack(lines):
-                    try:
-                        sent = await ch.send(chunk, allowed_mentions=discord.AllowedMentions.none())
-                        waiting = self.callbacks.get(cid) or []
-                        for item in [w for w in waiting if w[0] in chunk]:
-                            waiting.remove(item)
-                            _notify(item[1], sent)
-                        self.posted += 1
-                        self.last_error = None
-                    except Exception as e:
-                        self.last_error = f"{type(e).__name__}"
-                        log.warning("transcript post failed: %r", e)
-                    await asyncio.sleep(self.min_gap)
+                for it in items:
+                    sent = await self._post_pieces(ch, it["line"], "transcript")
+                    if sent is not None and it["on_sent"] is not None:
+                        _notify(it["on_sent"], sent)
+                    if it["follow"] is not None:
+                        note = None
+                        try:
+                            note = it["follow"]()
+                            if asyncio.iscoroutine(note):
+                                note = await note
+                        except Exception as e:
+                            log.warning("follow-up note failed: %r", e)
+                        if note:
+                            await self._post_pieces(ch, note, "follow-up")

@@ -87,7 +87,7 @@ class Config:
         return self.data_dir / "oroboro_chronicles.json"
 
 
-DEFAULT_MODEL_URL = "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip"
+DEFAULT_MODEL_URL = "https://alphacephei.com/vosk/models/vosk-model-en-us-daanzu-20200905-lgraph.zip"
 
 
 def load() -> Config:

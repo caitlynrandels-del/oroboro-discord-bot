@@ -7,7 +7,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY . .
-# bake the 40 MB Vosk model into the image so cold starts don't download it
+# bake the Vosk model (en-us-daanzu-20200905-lgraph, ~133 MB download) into the image so cold starts don't download it
 RUN python -m oroboro.stt fetch
 ENV DATA_DIR=/data PYTHONUNBUFFERED=1
 RUN mkdir -p /data

@@ -7,11 +7,11 @@ Speculative modeling only. Not medical, legal, or operational advice.
 
 ## What it does (and doesn't)
 
-- **Live voice transcription of you only.** Your audio is streamed into a local Vosk recognizer while you talk. When you pause, the finished line is saved to the Nexus and posted as a transcript line: `[Dec 13 16:30:05 MST] what you said`. While you're mid-sentence, one "live" message shows the in-progress words (edited at most about every 1.5 s) and then becomes the final line.
+- **Live voice transcription of you only.** Your audio is streamed into a local Vosk recognizer while you talk. When you pause, the finished line is saved to the Nexus and posted as a transcript line: `[Dec 13 8:47 PM PT] Name: what you said`. Each utterance is posted once, as its own message, and never edited. Nothing is shown while you're mid-sentence.
 - **Your text messages** are logged to the Nexus silently.
 - **Voice messages and audio files you post** (record one from the Discord mobile app) are transcribed locally and posted the same way. This also works when live voice is unavailable on a host.
 - **It never talks back.** No replies, no acknowledgements, no commentary, no TTS. The only things it posts are transcript lines. Command answers go to your DMs or are a reaction on your command message. The future self-posting hook (`SELF_POST_ENABLED`) is off and has no behavior yet.
-- **Nothing leaves the box.** Speech-to-text is local (Vosk). No outside LLM or AI/speech API. The only network traffic is Discord, plus a one-time download of the 40 MB speech model if it isn't baked in.
+- **Nothing leaves the box.** Speech-to-text is local (Vosk). No outside LLM or AI/speech API. The only network traffic is Discord, plus a one-time download of the speech model if it isn't baked in.
 
 ### Two modes: owner-only, or open
 `DISCORD_TOKEN` is the only required setting. `OWNER_ID`, `GUILD_ID` and `TRANSCRIPT_CHANNEL_ID` are optional, and a blank value counts as unset.
@@ -52,9 +52,9 @@ Both modes: if `GUILD_ID` is set, the bot ignores other servers and leaves any s
 |---|---|
 | `oroboro_discord_bot.py` | Discord glue: owner lock, commands, listeners, DM backup/restore. |
 | `oroboro/core.py` | Nexus, Transcriber, Dictator, Levy, Genesis. Pipeline: Dictator → Transcriber → Levy → Nexus → Genesis mirror. |
-| `oroboro/voice.py` | Owner-only live sink: 48 kHz stereo → 16 kHz mono → streaming recognizer, partials and finals. |
+| `oroboro/voice.py` | Owner-only live sink: 48 kHz stereo → 16 kHz mono → streaming recognizer, one final line per utterance. |
 | `oroboro/stt.py` | Vosk engine (lazy load, idle unload), ffmpeg decode for files. |
-| `oroboro/poster.py` | Transcript feed: batching, 2000-char splitting, live-message edits, rate-limit gaps. |
+| `oroboro/poster.py` | Transcript feed: batching, 2000-char splitting, one message per line, never edited, separate loop notes, rate-limit gaps. |
 | `oroboro/backup.py` | Off-site persistence through your own DMs. |
 | `oroboro/health.py` | Tiny `/health` endpoint (only when the host sets `PORT`). |
 | `oroboro/config.py` | Environment-only configuration. |
@@ -63,7 +63,7 @@ Nexus definitions follow the canonical `oroboro-core.js`: Nexus = registry + per
 
 ### Voice stack and why
 - **Receive:** **py-cord 2.8.1** (`discord.sinks`) with Discord's DAVE end-to-end voice encryption handled (`davey`). `discord-ext-voice-recv` does not decrypt DAVE, so it can't read current Discord voice. py-cord's built-in sinks are unusable in 2.8.1, so `OwnerSink` is a small custom sink that streams frames live (it does not wait for a recording to stop).
-- **Transcription:** **Vosk, small English model (vosk-model-small-en-us-0.15)**. Streaming, CPU only, about 190 MB RAM measured, about 0.13x real-time on a full modern core. faster-whisper tiny isn't streaming and needs more RAM. **Google's speech API is not used.**
+- **Transcription:** **Vosk, English model vosk-model-en-us-daanzu-20200905-lgraph** (the small model can still be chosen with `VOSK_MODEL_URL`). Streaming, CPU only, see the model comparison in the update report on a full modern core. faster-whisper tiny isn't streaming and needs more RAM. **Google's speech API is not used.**
 - **Honest status:** py-cord marks voice receive as work in progress after DAVE, and it can only be proven against real Discord. The Vosk, sink, poster, Nexus, backup and owner-lock code were tested locally with simulated audio. If live receive misbehaves on your first try, `!status` shows frame counts, and **voice messages still work**.
 
 ### Persistence
@@ -142,7 +142,7 @@ The bot learns her recurring material from the Nexus itself. There are no keywor
 - rhythm: syllables-per-word patterns, and a timing signature (length, syllable rate, gap);
 - recurring MIDI interval motifs.
 
-Each signal is scored against its own history. A line is marked only when its combined surprise beats the running mean + 0.5 sd of all earlier lines, so the bar adapts to the data. A marked line stays one line: the echoed phrase is **bold**, then a quiet `↺ N` (how many times it has come back) links to the message where it first appeared. When a melodic motif repeats, a short note like `· ♪ +2 +2 −4` is added. The link is stored in the Nexus as `meta.echo` (`phrase`, `refs` to earlier chronicle indices, `first`, `returns`, `z`, `motif`). Message links are stored as `{"type":"link"}` records, so the index rebuilds after a restart. `!loops` (or `!themes`) DMs a summary of the top phrases, theme clusters, rhythms and motifs, with jump links. `HIGHLIGHT_LOOPS=0` turns all of it off.
+Each signal is scored against its own history. A line is marked only when its combined surprise beats the running mean + 0.5 sd of all earlier lines, so the bar adapts to the data. The transcript line itself always stays plain. When a line echoes earlier material, the bot posts a separate short note in the same channel right after it, naming the echoed phrase, how many times it came back, jump links to the earlier line(s), and the repeated melody if there is one. The link is stored in the Nexus as `meta.echo` (`phrase`, `refs` to earlier chronicle indices, `first`, `returns`, `z`, `motif`). Message links are stored as `{"type":"link"}` records, so the index rebuilds after a restart. `!loops` (or `!themes`) DMs a summary of the top phrases, theme clusters, rhythms and motifs, with jump links. `HIGHLIGHT_LOOPS=0` turns the follow-up notes off.
 
 ## Limits and risks
 - **CPU is the constraint.** Vosk small needs roughly 0.13 CPU-seconds per second of speech on a modern full core. A 25% CPU slice should keep up; Render's free tier has a much smaller CPU share and may lag behind during long speech. Latency after you pause is about 1 second (0.8 s silence timer plus decode) on an adequate host.

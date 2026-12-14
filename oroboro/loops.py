@@ -292,6 +292,33 @@ class LoopIndex:
             extra += " \u00b7 \u266a " + fmt_intervals(m["intervals"])
         return f"{out}  {mark}{extra}"
 
+    def note(self, echo: dict | None) -> str | None:
+        """A separate, tidy follow-up post for a line that echoes earlier material (the line itself stays plain)."""
+        if not echo:
+            return None
+        refs = list(echo.get("refs") or [])
+        links, seen = [], set()
+        for i in refs:
+            u = self.links.get(i)
+            if u and u not in seen:
+                seen.add(u)
+                links.append(f"[earlier line](<{u}>)" if not links else f"[again](<{u}>)")
+        where = (" " + " · ".join(links)) if links else ""
+        n = echo.get("returns") or len(refs)
+        times = "once before" if n == 1 else f"{n} times before"
+        kind = echo.get("kind")
+        if kind == "phrase":
+            head = f"↺ “{echo.get('phrase', '')}” came back, heard {times}"
+        elif kind == "rhythm":
+            head = f"↺ Same rhythm as {times}"
+        else:
+            head = f"↺ A melody came back, heard {times}"
+        extra = ""
+        m = echo.get("motif")
+        if m and m.get("intervals"):
+            extra = " · ♪ " + fmt_intervals(m["intervals"])
+        return f"{head}{where}{extra}"
+
     def summary(self, top: int = 8) -> str:
         """!loops: her strongest recurring phrases, theme clusters, rhythms and motifs, with jump links."""
         def jl(i):

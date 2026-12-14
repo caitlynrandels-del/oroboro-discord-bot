@@ -74,7 +74,21 @@ def loop_echo(text, meta, speaker) -> dict | None:
 
 
 def render_line(text, echo) -> str:
-    return loop_index.render(text, echo) if (loop_index is not None and echo) else text
+    return text  # transcript lines stay plain; a connection is posted as a separate follow-up note
+
+
+def follow_note(echo, idx: int):
+    """Callback run after this line is posted: the separate loop/theme note (HIGHLIGHT_LOOPS), or None."""
+    if loop_index is None or not echo or not cfg.highlight_loops:
+        return None
+
+    def _note():
+        try:
+            return loop_index.note(echo)
+        except Exception as e:
+            log.warning("loop note failed: %r", e)
+            return None
+    return _note
 
 
 def link_saver(idx: int):
@@ -103,7 +117,7 @@ runtime_target: int | None = None  # set by !transcripts, stored in the Nexus (s
 poster = TranscriptPoster(bot, lambda g: allowed_guild(g), edit_every=cfg.live_edit_seconds)
 try:
     from zoneinfo import ZoneInfo
-    TZ = ZoneInfo(os.getenv("TRANSCRIPT_TZ") or "UTC")
+    TZ = ZoneInfo((os.getenv("TIMEZONE") or os.getenv("TRANSCRIPT_TZ") or "America/Los_Angeles").strip())
 except Exception:
     TZ = None
 _started = False
@@ -344,9 +358,10 @@ async def on_message(message):
                                                    meta=meta, speaker_id=message.author.id)
                 if entry:
                     remember_notes(notes, message.author.id)
+                    _i = len(transcriber.chronicles) - 1
                     poster.submit(transcript_target(message.channel.id),
-                                  label_for(message.author.display_name) + render_line(entry["text"], echo)
-                                  + midi_suffix(notes), TZ, on_sent=link_saver(len(transcriber.chronicles) - 1))
+                                  label_for(message.author.display_name) + entry["text"]
+                                  + midi_suffix(notes), TZ, on_sent=link_saver(_i), follow=follow_note(echo, _i))
                 else:
                     try:
                         await message.add_reaction("\u2754")
@@ -386,7 +401,7 @@ async def heard(guild_id, text, meta):
     target = transcript_target(join_channels.get(guild_id))
     sid, sname = meta.get("speaker_id"), meta.get("speaker_name")
     if not text:
-        await poster.final(target, "", TZ, key=sid)  # nothing intelligible: clear a stale live line
+        return  # nothing intelligible: nothing is posted
         return
     echo = loop_echo(text, meta, sid)
     if echo:
@@ -396,15 +411,14 @@ async def heard(guild_id, text, meta):
     if entry:  # then the transcript line, as soon as the speaker pauses
         notes = (meta.get("midi") or {}).get("notes") or []
         remember_notes(notes, sid)
-        await poster.final(target, render_line(entry["text"], echo) + midi_suffix(notes), TZ, key=sid,
-                           label=label_for(sname), on_sent=link_saver(len(transcriber.chronicles) - 1))
+        _i = len(transcriber.chronicles) - 1
+        await poster.final(target, entry["text"] + midi_suffix(notes), TZ, key=sid,
+                           label=label_for(sname), on_sent=link_saver(_i), follow=follow_note(echo, _i))
 
 
 async def heard_partial(guild_id, text, info):
-    """In-progress words: shown by editing one live message per speaker (throttled). Never stored; only finals are."""
-    if cfg.live_partials:
-        poster.partial(transcript_target(join_channels.get(guild_id)), text, TZ, key=info.get("speaker_id"),
-                       label=label_for(info.get("speaker_name")))
+    """Live partials are no longer posted: one utterance = one post, after the end of speech."""
+    return
 
 
 def start_listening(vc) -> str | None:
@@ -418,11 +432,8 @@ def start_listening(vc) -> str | None:
     async def on_text(text, meta, _gid=vc.guild.id):
         await heard(_gid, text, meta)
 
-    async def on_partial(text, info, _gid=vc.guild.id):
-        await heard_partial(_gid, text, info)
-
     sink = OwnerSink(OWNER_ID, engine, asyncio.get_running_loop(), on_text, cfg.silence_flush,
-                     on_partial=on_partial if cfg.live_partials else None,
+                     on_partial=None,  # no live partials: the line is posted once, when the utterance ends
                      midi_enabled=cfg.midi_enabled)
     loop = asyncio.get_running_loop()
     gid = vc.guild.id

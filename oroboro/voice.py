@@ -281,7 +281,7 @@ class OwnerSink(Sink):
             "level_db": round(sum(levels) / len(levels), 1) if levels else None,
             "peak_db": max(levels) if levels else None,
             "secs": round(samples / 16000, 1),
-            "stt": "vosk-small-en-us",
+            "stt": "vosk-local",
         }
         if notes is not None:
             meta["midi"] = {"notes": notes, "summary": md.compact(notes), "count": len(notes)}
