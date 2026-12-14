@@ -114,6 +114,9 @@ Create a Python bot deployment, point it at the GitHub repo (or upload the files
 - Missing `OWNER_ID` is fine now. Earlier versions exited at startup when it was blank.
 - Check the deploy log in Render (service → Logs / Events) for the first error line.
 
+## Live voice and libopus
+py-cord loads libopus lazily, so `discord.opus.is_loaded()` is False until the first decoder exists, even when libopus is installed. An earlier version checked that flag before listening and wrongly reported "libopus is not installed on this host". The bot now loads libopus itself before listening: `OPUS_LIB` if set, then the system lookup, then common library paths, then the libopus bundled in the `av` wheel (so it also works on a native Python host without apt). After the redeploy, type `!leave` then `!join` again.
+
 ## Limits and risks
 - **CPU is the constraint.** Vosk small needs roughly 0.13 CPU-seconds per second of speech on a modern full core. A 25% CPU slice should keep up; Render's free tier has a much smaller CPU share and may lag behind during long speech. Latency after you pause is about 1 second (0.8 s silence timer plus decode) on an adequate host.
 - **RAM:** about 250 MB process total with the model loaded. Fine for 512 MB, tight for 256 MB. The model unloads after `STT_IDLE_UNLOAD_MIN` idle minutes.

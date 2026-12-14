@@ -7,3 +7,5 @@ numpy>=1.26
 imageio-ffmpeg>=0.5
 python-dotenv>=1.0
 tzdata
+# Bundles a libopus shared library, so live voice works even on hosts without system libopus
+av>=12

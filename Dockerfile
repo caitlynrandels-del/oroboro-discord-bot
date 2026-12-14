@@ -1,6 +1,7 @@
 # libopus is needed to decode Discord voice. Everything else (ffmpeg, speech model) comes from pip / a download.
 FROM python:3.12-slim
 RUN apt-get update && apt-get install -y --no-install-recommends libopus0 ca-certificates \
+    && ldconfig \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY requirements.txt .

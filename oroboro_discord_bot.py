@@ -24,6 +24,7 @@ from oroboro import config as cfgmod
 from oroboro.core import build_system
 from oroboro.health import start_health_server
 from oroboro.poster import TranscriptPoster
+from oroboro.opusload import ensure_opus
 from oroboro.stt import VoskEngine, ensure_model
 from oroboro.voice import OwnerSink
 
@@ -331,8 +332,9 @@ def start_listening(vc) -> str | None:
     """Returns None on success, or a short reason."""
     if vc.is_recording():
         return None
-    if not discord.opus.is_loaded():
-        return "libopus is not installed on this host"
+    loaded, how = ensure_opus()  # py-cord loads libopus lazily, so is_loaded() alone is not a real check
+    if not loaded:
+        return "libopus could not be loaded on this host"
 
     async def on_text(text, meta, _gid=vc.guild.id):
         await heard(_gid, text, meta)
